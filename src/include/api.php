@@ -15,11 +15,13 @@ function vmn_reply(array $payload): void {
 
 if (($_SERVER['REQUEST_METHOD'] ?? 'POST') !== 'POST') vmn_reply(['ok' => false, 'error' => 'POST attendu.']);
 
-// Vérification du jeton CSRF (en plus de celle d'Unraid).
-if (!getenv('VMNET_NO_CSRF')) {
+// Jeton CSRF : sur Unraid, local_prepend.php (auto_prepend_file de PHP) le vérifie avant nous,
+// arrête la requête s'il est faux, puis le retire de $_POST. S'il n'a pas tourné, on vérifie nous-mêmes.
+if (!getenv('VMNET_NO_CSRF') && !function_exists('csrf_terminate')) {
   $var = @parse_ini_file('/var/local/emhttp/var.ini') ?: [];
   $token = (string)($var['csrf_token'] ?? '');
-  if ($token === '' || !hash_equals($token, (string)($_POST['csrf_token'] ?? ''))) {
+  $sent = (string)($_POST['csrf_token'] ?? ($_SERVER['HTTP_X_CSRF_TOKEN'] ?? ''));
+  if ($token === '' || !hash_equals($token, $sent)) {
     vmn_reply(['ok' => false, 'error' => 'Jeton de sécurité invalide : rechargez la page.']);
   }
 }

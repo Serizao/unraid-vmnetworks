@@ -80,7 +80,7 @@
 
   /* ---------------- API et état ---------------- */
 
-  function csrf() { return BOOT.csrf || window.csrf_token || ''; }
+  function csrf() { return window.csrf_token || BOOT.csrf || ''; }
 
   VMNet.api = async function (action, data) {
     const body = new URLSearchParams();
@@ -91,7 +91,7 @@
     const txt = await r.text();
     let j;
     try { j = JSON.parse(txt); } catch (e) { throw new Error('Réponse inattendue du serveur (' + r.status + ').'); }
-    if (!j.ok) throw new Error(j.error || 'Erreur inconnue.');
+    if (!j.ok) throw new Error(/csrf_token/.test(j.error || '') ? 'Jeton de sécurité refusé par Unraid : rechargez la page.' : (j.error || 'Erreur inconnue.'));
     return j.result;
   };
 

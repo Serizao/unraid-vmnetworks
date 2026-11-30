@@ -116,7 +116,15 @@ tests/run.sh         scénario de bout en bout de la bibliothèque PHP (virsh/do
 tests/ui/            test de l'interface dans Chrome sans écran (puppeteer-core)
 ```
 
-Pour publier une nouvelle version : modifiez `src/`, lancez `python3 build.py` (la version est la date du jour ; ajoutez un suffixe pour une deuxième version le même jour, ex. `python3 build.py 2026.11.30a`), puis committez `vmnetworks.plg` avec les sources. Pour tester :
+Pour publier une nouvelle version :
+
+1. modifiez `src/` ;
+2. lancez `python3 build.py`. La version est la date du jour ; pour une deuxième version le même jour, ajoutez un numéro, par exemple `python3 build.py 2026.11.30.2` (pas de lettre : Unraid la verrait comme plus ancienne) ;
+3. lancez `./publier.sh "message"` : il fait le commit et le push.
+
+Sur Unraid, la mise à jour se fait dans **Plugins → Vérifier les mises à jour**, ou dans le terminal avec `plugin update vmnetworks.plg`.
+
+Pour tester :
 
 ```
 bash tests/run.sh
