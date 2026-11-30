@@ -1,0 +1,6 @@
+Menu="VMNetworks:2"
+Title="Réseaux et routeurs"
+Tag="list"
+Markdown="false"
+---
+<?php $vmnet_page = 'manage'; include '/usr/local/emhttp/plugins/vmnetworks/include/page.php'; ?>

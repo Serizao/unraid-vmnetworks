@@ -1,0 +1,5 @@
+#!/bin/bash
+# vmnetworks : appelé par Unraid quand l'array et les services ont démarré.
+# On attend un peu que Docker et libvirt soient prêts, puis on réapplique en arrière-plan.
+nohup php /usr/local/emhttp/plugins/vmnetworks/scripts/apply.php 20 >/dev/null 2>&1 &
+exit 0

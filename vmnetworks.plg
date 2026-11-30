@@ -1,0 +1,3402 @@
+<?xml version='1.0' standalone='yes'?>
+<!DOCTYPE PLUGIN [
+<!ENTITY name      "vmnetworks">
+<!ENTITY author    "vmnetworks">
+<!ENTITY version   "2026.11.30">
+<!ENTITY launch    "VMNetworks">
+<!ENTITY pluginURL "https://raw.githubusercontent.com/Serizao/unraid-vmnetworks/main/vmnetworks.plg">
+<!ENTITY plugdir   "/usr/local/emhttp/plugins/&name;">
+<!ENTITY cfgdir    "/boot/config/plugins/&name;">
+]>
+<PLUGIN name="&name;" author="&author;" version="&version;" launch="&launch;" pluginURL="&pluginURL;" min="7.0.0" icon="sitemap">
+
+<CHANGES>
+##&name;
+###&version;
+- Réseaux virtuels des VM : création, modes isolé / NAT / routé / niveau 2
+- DHCP avec IP fixes par adresse MAC, DNS interne
+- Ponts et VLAN d'Unraid, liens VM et conteneurs Docker
+- Routeur virtuel (DHCP, DNS, NAT, routage entre réseaux)
+- Vue graphique avec glisser-relier
+</CHANGES>
+
+<!-- Préparation : on repart d'un dossier propre -->
+<FILE Run="/bin/bash">
+<INLINE>
+rm -rf &plugdir;
+mkdir -p &plugdir;/include &plugdir;/assets &plugdir;/scripts &plugdir;/event &plugdir;/router &cfgdir;
+</INLINE>
+</FILE>
+
+<FILE Name="&plugdir;/VMNetworks.page">
+<INLINE><![CDATA[Menu="Tasks:66"
+Type="xmenu"
+Title="Réseaux VM"
+Tabs="true"
+Code="e90f"
+---
+]]></INLINE>
+</FILE>
+<FILE Name="&plugdir;/VMNetTopology.page">
+<INLINE><![CDATA[Menu="VMNetworks:1"
+Title="Topologie"
+Tag="sitemap"
+Markdown="false"
+---
+<?php $vmnet_page = 'topology'; include '/usr/local/emhttp/plugins/vmnetworks/include/page.php'; ?>
+]]></INLINE>
+</FILE>
+<FILE Name="&plugdir;/VMNetManage.page">
+<INLINE><![CDATA[Menu="VMNetworks:2"
+Title="Réseaux et routeurs"
+Tag="list"
+Markdown="false"
+---
+<?php $vmnet_page = 'manage'; include '/usr/local/emhttp/plugins/vmnetworks/include/page.php'; ?>
+]]></INLINE>
+</FILE>
+<FILE Name="&plugdir;/include/lib.php">
+<INLINE><![CDATA[<?php
+/*
+ * vmnetworks - Gestion des réseaux virtuels des VM pour Unraid
+ * Bibliothèque principale (libvirt, DHCP, DNS, VLAN, Docker, routeurs virtuels)
+ *
+ * Toutes les commandes externes passent par vmn_run() avec des arguments
+ * échappés un par un : aucune saisie utilisateur n'est concaténée telle quelle.
+ */
+
+class VmnError extends Exception {}
+
+define('VMN_PLUGIN', 'vmnetworks');
+define('VMN_CFG_DIR', getenv('VMNET_CFG_DIR') ?: '/boot/config/plugins/vmnetworks');
+define('VMN_CFG_FILE', VMN_CFG_DIR . '/config.json');
+define('VMN_RUN_DIR', getenv('VMNET_RUN_DIR') ?: '/var/lib/vmnetworks');
+define('VMN_PLUGIN_DIR', getenv('VMNET_PLUGIN_DIR') ?: '/usr/local/emhttp/plugins/vmnetworks');
+define('VMN_LIBVIRT_STATUS_DIR', getenv('VMNET_LIBVIRT_STATUS_DIR') ?: '/var/lib/libvirt/dnsmasq');
+define('VMN_SYS_NET', getenv('VMNET_SYS_NET') ?: '/sys/class/net');
+define('VMN_DOCKER_AUTOSTART', getenv('VMNET_DOCKER_AUTOSTART') ?: '/var/lib/docker/unraid-autostart');
+define('VMN_ROUTER_IMAGE', 'vmnetworks-router:1');
+define('VMN_DOCKER_PREFIX', 'vmnet-');
+define('VMN_ROUTER_PREFIX', 'vmnet-router-');
+define('VMN_SYSTEM_NETS', ['default']);
+
+/* ------------------------------------------------------------------ */
+/* Utilitaires                                                         */
+/* ------------------------------------------------------------------ */
+
+function vmn_log(string $msg): void {
+  if (function_exists('openlog')) {
+    openlog(VMN_PLUGIN, LOG_PID, LOG_USER);
+    syslog(LOG_INFO, $msg);
+    closelog();
+  }
+}
+
+/** Exécute une commande. $argv est un tableau : chaque élément est échappé. */
+function vmn_run(array $argv, ?int &$rc = null): string {
+  $cmd = implode(' ', array_map('escapeshellarg', $argv)) . ' 2>&1';
+  $out = [];
+  exec($cmd, $out, $rc);
+  return implode("\n", $out);
+}
+
+/** Exécute une commande et lève une erreur lisible si elle échoue. */
+function vmn_must(array $argv, string $what): string {
+  $out = vmn_run($argv, $rc);
+  if ($rc !== 0) {
+    vmn_log("échec: $what: " . $out);
+    throw new VmnError($what . ' : ' . trim(preg_replace('/^error:\s*/mi', '', $out)));
+  }
+  return $out;
+}
+
+function vmn_tmpfile(string $content): string {
+  if (!is_dir(VMN_RUN_DIR)) @mkdir(VMN_RUN_DIR, 0755, true);
+  $f = tempnam(VMN_RUN_DIR, 'xml');
+  file_put_contents($f, $content);
+  return $f;
+}
+
+/* ------------------------------------------------------------------ */
+/* Configuration du plugin                                             */
+/* ------------------------------------------------------------------ */
+
+function vmn_cfg_default(): array {
+  return ['version' => 1, 'layout' => [], 'networks' => [], 'docker_links' => [], 'routers' => []];
+}
+
+function vmn_cfg_load(): array {
+  $cfg = vmn_cfg_default();
+  if (is_file(VMN_CFG_FILE)) {
+    $j = json_decode((string)file_get_contents(VMN_CFG_FILE), true);
+    if (is_array($j)) $cfg = array_replace($cfg, $j);
+  }
+  foreach (['layout', 'networks', 'docker_links', 'routers'] as $k) {
+    if (!is_array($cfg[$k] ?? null)) $cfg[$k] = [];
+  }
+  return $cfg;
+}
+
+function vmn_cfg_save(array $cfg): void {
+  if (!is_dir(VMN_CFG_DIR)) @mkdir(VMN_CFG_DIR, 0755, true);
+  $tmp = VMN_CFG_FILE . '.tmp';
+  file_put_contents($tmp, json_encode($cfg, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE));
+  rename($tmp, VMN_CFG_FILE);
+}
+
+/** Verrou global pour les actions qui modifient quelque chose. */
+function vmn_lock() {
+  if (!is_dir(VMN_RUN_DIR)) @mkdir(VMN_RUN_DIR, 0755, true);
+  $fh = fopen(VMN_RUN_DIR . '/lock', 'c');
+  if ($fh) flock($fh, LOCK_EX);
+  return $fh;
+}
+
+/* ------------------------------------------------------------------ */
+/* Validation                                                          */
+/* ------------------------------------------------------------------ */
+
+function vmn_valid_net_name(string $n): string {
+  if (!preg_match('/^[A-Za-z0-9][A-Za-z0-9_-]{0,30}$/', $n))
+    throw new VmnError("Nom de réseau invalide : lettres, chiffres, « - » et « _ » uniquement (31 caractères max).");
+  return $n;
+}
+
+function vmn_valid_mac(string $m): string {
+  $m = strtolower(trim($m));
+  if (!preg_match('/^([0-9a-f]{2}:){5}[0-9a-f]{2}$/', $m)) throw new VmnError("Adresse MAC invalide : $m");
+  return $m;
+}
+
+function vmn_valid_hostname(string $h): string {
+  $h = trim($h);
+  if (!preg_match('/^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/', $h))
+    throw new VmnError("Nom d'hôte invalide : $h (lettres, chiffres et tirets).");
+  return strtolower($h);
+}
+
+function vmn_hostname_from(string $s): string {
+  $h = strtolower(preg_replace('/[^A-Za-z0-9-]+/', '-', $s));
+  $h = trim(substr($h, 0, 63), '-');
+  return $h !== '' ? $h : 'hote';
+}
+
+function vmn_valid_domain(string $d): string {
+  $d = strtolower(trim($d));
+  if ($d === '') return '';
+  if (!preg_match('/^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/', $d) || strlen($d) > 200)
+    throw new VmnError("Nom de domaine invalide : $d");
+  return $d;
+}
+
+function vmn_valid_container_name(string $c): string {
+  $c = ltrim($c, '/');
+  if (!preg_match('/^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/', $c)) throw new VmnError("Nom de conteneur invalide : $c");
+  return $c;
+}
+
+function vmn_valid_router_id(string $r): string {
+  if (!preg_match('/^r[0-9]{1,4}$/', $r)) throw new VmnError("Identifiant de routeur invalide.");
+  return $r;
+}
+
+function vmn_bool($v): bool {
+  return $v === true || $v === 1 || $v === '1' || $v === 'true' || $v === 'on' || $v === 'yes';
+}
+
+/* ------------------------------------------------------------------ */
+/* Calculs IPv4                                                        */
+/* ------------------------------------------------------------------ */
+
+function vmn_ip2int(string $ip): int {
+  $ip = trim($ip);
+  if (!filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4)) throw new VmnError("Adresse IP invalide : $ip");
+  return ip2long($ip) & 0xFFFFFFFF;
+}
+
+function vmn_int2ip(int $n): string {
+  return long2ip($n & 0xFFFFFFFF);
+}
+
+/** Analyse « a.b.c.d/p » et renvoie le réseau normalisé. */
+function vmn_cidr(string $cidr): array {
+  if (!preg_match('#^\s*(\d{1,3}(?:\.\d{1,3}){3})/(\d{1,2})\s*$#', $cidr, $m))
+    throw new VmnError("Sous-réseau invalide : « $cidr » (exemple : 10.10.10.0/24).");
+  $p = (int)$m[2];
+  if ($p > 32) throw new VmnError("Préfixe invalide : /$p");
+  $ip = vmn_ip2int($m[1]);
+  $mask = $p === 0 ? 0 : ((0xFFFFFFFF << (32 - $p)) & 0xFFFFFFFF);
+  $net = $ip & $mask;
+  $size = 1 << (32 - $p);
+  return ['net' => $net, 'prefix' => $p, 'mask' => $mask, 'size' => $size,
+          'bcast' => $net + $size - 1, 'cidr' => vmn_int2ip($net) . '/' . $p];
+}
+
+function vmn_in_cidr(string $ip, array $c): bool {
+  $i = vmn_ip2int($ip);
+  return $i >= $c['net'] && $i <= $c['bcast'];
+}
+
+function vmn_host_in_cidr(string $ip, array $c): bool {
+  $i = vmn_ip2int($ip);
+  return $i > $c['net'] && $i < $c['bcast'];
+}
+
+function vmn_overlap(array $a, array $b): bool {
+  return $a['net'] <= $b['bcast'] && $b['net'] <= $a['bcast'];
+}
+
+function vmn_netmask(int $p): string {
+  return vmn_int2ip($p === 0 ? 0 : ((0xFFFFFFFF << (32 - $p)) & 0xFFFFFFFF));
+}
+
+/** Plage réservée aux conteneurs Docker : un bloc en fin de sous-réseau. */
+function vmn_default_docker_range(array $c): string {
+  $dp = min(max($c['prefix'] + 3, 24), 30);
+  if ($dp <= $c['prefix']) $dp = $c['prefix'] + 1;
+  if ($dp > 30) return '';
+  $dsize = 1 << (32 - $dp);
+  return vmn_int2ip($c['bcast'] + 1 - $dsize) . '/' . $dp;
+}
+
+/** Plage DHCP par défaut, placée avant la plage Docker. */
+function vmn_default_dhcp(array $c, string $dockerRange): array {
+  if ($c['size'] >= 64) {
+    $start = $c['net'] + (int)ceil($c['size'] * 0.39);
+    $end = $c['net'] + (int)floor($c['size'] * 0.78);
+  } else {
+    $start = $c['net'] + 2;
+    $end = $c['bcast'] - 1;
+  }
+  if ($dockerRange !== '') {
+    $d = vmn_cidr($dockerRange);
+    if ($end >= $d['net']) $end = $d['net'] - 1;
+  }
+  if ($end < $start) $end = $start;
+  return ['start' => vmn_int2ip($start), 'end' => vmn_int2ip($end)];
+}
+
+/* ------------------------------------------------------------------ */
+/* Libvirt                                                             */
+/* ------------------------------------------------------------------ */
+
+function vmn_libvirt_ok(): bool {
+  static $ok = null;
+  if ($ok === null) { vmn_run(['virsh', 'net-list', '--all', '--name'], $rc); $ok = ($rc === 0); }
+  return $ok;
+}
+
+function vmn_lines(string $s): array {
+  return array_values(array_filter(array_map('trim', explode("\n", $s)), fn($l) => $l !== ''));
+}
+
+function vmn_net_names(): array {
+  if (!vmn_libvirt_ok()) return [];
+  return vmn_lines(vmn_run(['virsh', 'net-list', '--all', '--name']));
+}
+
+function vmn_net_info(string $name): array {
+  $out = vmn_run(['virsh', 'net-info', $name], $rc);
+  $info = ['active' => false, 'autostart' => false, 'persistent' => false, 'bridge' => ''];
+  if ($rc !== 0) return $info;
+  foreach (explode("\n", $out) as $l) {
+    if (!preg_match('/^\s*([^:]+):\s*(.*)$/', $l, $m)) continue;
+    $k = strtolower(trim($m[1])); $v = trim($m[2]);
+    if ($k === 'active') $info['active'] = ($v === 'yes');
+    elseif ($k === 'autostart') $info['autostart'] = ($v === 'yes');
+    elseif ($k === 'persistent') $info['persistent'] = ($v === 'yes');
+    elseif ($k === 'bridge') $info['bridge'] = $v;
+  }
+  return $info;
+}
+
+function vmn_net_xml(string $name): string {
+  return vmn_must(['virsh', 'net-dumpxml', '--inactive', $name], "Lecture du réseau $name");
+}
+
+/** Transforme le XML libvirt d'un réseau en tableau simple. */
+function vmn_parse_net_xml(string $xml): array {
+  $prev = libxml_use_internal_errors(true);
+  $x = simplexml_load_string($xml);
+  libxml_use_internal_errors($prev);
+  if (!$x) throw new VmnError("XML de réseau illisible.");
+  $r = [
+    'name' => (string)$x->name, 'uuid' => (string)$x->uuid,
+    'bridge' => isset($x->bridge) ? (string)$x->bridge['name'] : '',
+    'forward' => isset($x->forward) ? ((string)$x->forward['mode'] ?: 'nat') : '',
+    'forward_dev' => isset($x->forward) ? (string)$x->forward['dev'] : '',
+    'domain' => isset($x->domain) ? (string)$x->domain['name'] : '',
+    'dns_hosts' => [], 'ip' => null, 'dhcp' => null,
+  ];
+  if (isset($x->dns)) {
+    foreach ($x->dns->host as $h) {
+      $names = [];
+      foreach ($h->hostname as $hn) $names[] = (string)$hn;
+      $r['dns_hosts'][] = ['ip' => (string)$h['ip'], 'names' => $names];
+    }
+  }
+  foreach ($x->ip as $ip) {
+    $fam = (string)$ip['family'];
+    if ($fam !== '' && $fam !== 'ipv4') continue;
+    $addr = (string)$ip['address'];
+    if (!filter_var($addr, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4)) continue;
+    $prefix = (string)$ip['prefix'];
+    if ($prefix === '' && (string)$ip['netmask'] !== '') {
+      $prefix = (string)(32 - (int)log((~vmn_ip2int((string)$ip['netmask']) & 0xFFFFFFFF) + 1, 2));
+    }
+    if ($prefix === '') $prefix = '24';
+    $c = vmn_cidr($addr . '/' . (int)$prefix);
+    $r['ip'] = ['address' => $addr, 'prefix' => (int)$prefix, 'cidr' => $c['cidr']];
+    if (isset($ip->dhcp)) {
+      $d = ['start' => '', 'end' => '', 'hosts' => []];
+      if (isset($ip->dhcp->range)) {
+        $d['start'] = (string)$ip->dhcp->range[0]['start'];
+        $d['end'] = (string)$ip->dhcp->range[0]['end'];
+      }
+      foreach ($ip->dhcp->host as $h) {
+        $d['hosts'][] = ['mac' => strtolower((string)$h['mac']), 'ip' => (string)$h['ip'], 'name' => (string)$h['name']];
+      }
+      $r['dhcp'] = $d;
+    }
+    break; // seule la première adresse IPv4 est gérée
+  }
+  // Mode simplifié présenté à l'utilisateur
+  if ($r['forward'] === 'bridge' || $r['forward'] === 'passthrough') $r['mode'] = 'bridge';
+  elseif ($r['ip'] === null) $r['mode'] = 'l2';
+  elseif ($r['forward'] === 'nat') $r['mode'] = 'nat';
+  elseif ($r['forward'] === 'route') $r['mode'] = 'route';
+  elseif ($r['forward'] === '') $r['mode'] = 'isolated';
+  else $r['mode'] = 'other';
+  return $r;
+}
+
+/**
+ * Construit le XML libvirt d'un réseau.
+ * $n : name, uuid?, bridge, mode (isolated|nat|route|l2), host_ip, prefix,
+ *      dhcp{enabled,start,end,hosts[]}, domain, dns_hosts[{ip,names[]}]
+ */
+function vmn_build_net_xml(array $n): string {
+  $d = new DOMDocument('1.0');
+  $d->formatOutput = true;
+  $net = $d->createElement('network');
+  $d->appendChild($net);
+  $add = function (DOMElement $parent, string $tag, array $attrs = [], ?string $text = null) use ($d): DOMElement {
+    $e = $d->createElement($tag);
+    foreach ($attrs as $k => $v) $e->setAttribute($k, (string)$v);
+    if ($text !== null) $e->appendChild($d->createTextNode($text));
+    $parent->appendChild($e);
+    return $e;
+  };
+  $add($net, 'name', [], $n['name']);
+  if (!empty($n['uuid'])) $add($net, 'uuid', [], $n['uuid']);
+  if (in_array($n['mode'], ['nat', 'route'], true)) $add($net, 'forward', ['mode' => $n['mode']]);
+  $add($net, 'bridge', ['name' => $n['bridge'], 'stp' => 'on', 'delay' => '0']);
+  if ($n['mode'] !== 'l2') {
+    if (!empty($n['domain'])) $add($net, 'domain', ['name' => $n['domain'], 'localOnly' => 'yes']);
+    if (!empty($n['dns_hosts'])) {
+      $dns = $add($net, 'dns');
+      foreach ($n['dns_hosts'] as $h) {
+        $he = $add($dns, 'host', ['ip' => $h['ip']]);
+        foreach ($h['names'] as $hn) $add($he, 'hostname', [], $hn);
+      }
+    }
+    $ip = $add($net, 'ip', ['address' => $n['host_ip'], 'prefix' => (string)$n['prefix']]);
+    $dh = $n['dhcp'] ?? [];
+    $hosts = $dh['hosts'] ?? [];
+    if (!empty($dh['enabled']) || $hosts) {
+      $de = $add($ip, 'dhcp');
+      if (!empty($dh['enabled'])) $add($de, 'range', ['start' => $dh['start'], 'end' => $dh['end']]);
+      foreach ($hosts as $h) {
+        $attrs = ['mac' => $h['mac'], 'ip' => $h['ip']];
+        if (!empty($h['name'])) $attrs['name'] = $h['name'];
+        $add($de, 'host', $attrs);
+      }
+    }
+  }
+  return $d->saveXML($net);
+}
+
+function vmn_net_define(string $xml): void {
+  $f = vmn_tmpfile($xml);
+  try { vmn_must(['virsh', 'net-define', $f], "Définition du réseau"); }
+  finally { @unlink($f); }
+}
+
+/* ------------------------------------------------------------------ */
+/* Ponts de l'hôte (br0, VLAN…)                                        */
+/* ------------------------------------------------------------------ */
+
+function vmn_host_addrs(): array {
+  // nom d'interface => [ ['ip'=>..., 'prefix'=>...], ... ]
+  $out = vmn_run(['ip', '-o', '-4', 'addr', 'show'], $rc);
+  $r = [];
+  if ($rc !== 0) return $r;
+  foreach (explode("\n", $out) as $l) {
+    if (preg_match('/^\d+:\s+([^\s@:]+)\S*\s+inet\s+(\d+\.\d+\.\d+\.\d+)\/(\d+)/', $l, $m)) {
+      $r[$m[1]][] = ['ip' => $m[2], 'prefix' => (int)$m[3]];
+    }
+  }
+  return $r;
+}
+
+function vmn_default_route(): array {
+  $out = vmn_run(['ip', '-4', 'route', 'show', 'default'], $rc);
+  if ($rc === 0 && preg_match('/default via (\S+) dev (\S+)/', $out, $m)) return ['gw' => $m[1], 'dev' => $m[2]];
+  return ['gw' => '', 'dev' => ''];
+}
+
+function vmn_host_bridges(array $libvirtBridges): array {
+  $r = [];
+  $addrs = vmn_host_addrs();
+  foreach (glob(VMN_SYS_NET . '/*/bridge', GLOB_ONLYDIR) ?: [] as $p) {
+    $name = basename(dirname($p));
+    if (in_array($name, $libvirtBridges, true)) continue;
+    if ($name === 'docker0' || str_starts_with($name, 'br-') || str_starts_with($name, 'virbr')) continue;
+    $vlan = preg_match('/\.(\d+)$/', $name, $m) ? (int)$m[1] : null;
+    $carrier = @file_get_contents(VMN_SYS_NET . "/$name/carrier");
+    $ip = $addrs[$name][0] ?? null;
+    $r[] = ['name' => $name, 'vlan' => $vlan,
+            'ip' => $ip ? $ip['ip'] . '/' . $ip['prefix'] : '',
+            'link' => trim((string)$carrier) === '1',
+            'apipa' => $ip ? str_starts_with($ip['ip'], '169.254.') : false];
+  }
+  usort($r, fn($a, $b) => strnatcmp($a['name'], $b['name']));
+  return $r;
+}
+
+function vmn_existing_ifaces(): array {
+  return array_map('basename', glob(VMN_SYS_NET . '/*') ?: []);
+}
+
+/* ------------------------------------------------------------------ */
+/* Machines virtuelles                                                 */
+/* ------------------------------------------------------------------ */
+
+function vmn_vm_names(): array {
+  if (!vmn_libvirt_ok()) return [];
+  $out = vmn_run(['virsh', 'list', '--all', '--name'], $rc);
+  if ($rc !== 0) return [];
+  return array_values(array_filter(array_map('rtrim', explode("\n", $out)), fn($l) => trim($l) !== ''));
+}
+
+function vmn_domstate(string $vm): string {
+  return trim(vmn_run(['virsh', 'domstate', $vm]));
+}
+
+function vmn_domiflist(string $vm): array {
+  $out = vmn_run(['virsh', 'domiflist', $vm], $rc);
+  $r = [];
+  if ($rc !== 0) return $r;
+  $past = false;
+  foreach (explode("\n", $out) as $l) {
+    if (!$past) { if (preg_match('/^\s*-{5,}/', $l)) $past = true; continue; }
+    $f = preg_split('/\s+/', trim($l));
+    if (count($f) < 5) continue;
+    $r[] = ['iface' => $f[0], 'type' => $f[1], 'source' => $f[2], 'model' => $f[3], 'mac' => strtolower($f[4])];
+  }
+  return $r;
+}
+
+function vmn_domifaddr(string $vm, string $source): array {
+  $out = vmn_run(['virsh', 'domifaddr', $vm, '--source', $source], $rc);
+  $r = [];
+  if ($rc !== 0) return $r;
+  $past = false;
+  foreach (explode("\n", $out) as $l) {
+    if (!$past) { if (preg_match('/^\s*-{5,}/', $l)) $past = true; continue; }
+    $f = preg_split('/\s+/', trim($l));
+    if (count($f) >= 4 && $f[2] === 'ipv4') $r[strtolower($f[1])] = explode('/', $f[3])[0];
+  }
+  return $r;
+}
+
+function vmn_vm_exists(string $vm): bool {
+  return in_array($vm, vmn_vm_names(), true);
+}
+
+function vmn_all_vm_macs(): array {
+  $m = [];
+  foreach (vmn_vm_names() as $vm) foreach (vmn_domiflist($vm) as $if) $m[$if['mac']] = $vm;
+  return $m;
+}
+
+function vmn_random_mac(): string {
+  $used = vmn_all_vm_macs();
+  for ($i = 0; $i < 100; $i++) {
+    $mac = sprintf('52:54:00:%02x:%02x:%02x', random_int(0, 255), random_int(0, 255), random_int(0, 255));
+    if (!isset($used[$mac])) return $mac;
+  }
+  throw new VmnError("Impossible de générer une adresse MAC libre.");
+}
+
+/** Rebranche les interfaces des VM allumées sur le pont (après redémarrage d'un réseau). */
+function vmn_reattach_taps(string $bridge): void {
+  foreach (vmn_vm_names() as $vm) {
+    if (vmn_domstate($vm) !== 'running') continue;
+    foreach (vmn_domiflist($vm) as $if) {
+      if ($if['source'] === $bridge && $if['iface'] !== '-' && $if['iface'] !== '') {
+        vmn_run(['ip', 'link', 'set', $if['iface'], 'master', $bridge]);
+        vmn_run(['ip', 'link', 'set', $if['iface'], 'up']);
+      }
+    }
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Docker                                                              */
+/* ------------------------------------------------------------------ */
+
+function vmn_docker_ok(): bool {
+  static $ok = null;
+  if ($ok === null) { vmn_run(['docker', 'version', '--format', '{{.Server.Version}}'], $rc); $ok = ($rc === 0); }
+  return $ok;
+}
+
+/** Liste des conteneurs avec leurs réseaux Docker. */
+function vmn_containers(): array {
+  if (!vmn_docker_ok()) return [];
+  $out = vmn_run(['docker', 'ps', '-a', '--format', '{{.ID}}'], $rc);
+  if ($rc !== 0) return [];
+  $ids = vmn_lines($out);
+  if (!$ids) return [];
+  $fmt = '{{json .Name}}|{{json .State.Status}}|{{json .Config.Image}}|{{json .Config.Labels}}|{{json .NetworkSettings.Networks}}';
+  $out = vmn_run(array_merge(['docker', 'inspect', '--format', $fmt], $ids), $rc);
+  $r = [];
+  foreach (explode("\n", $out) as $l) {
+    $parts = explode('|', $l, 5);
+    if (count($parts) < 5) continue;
+    $name = ltrim((string)json_decode($parts[0]), '/');
+    $nets = [];
+    foreach ((array)json_decode($parts[4], true) as $nn => $nv) {
+      $nets[$nn] = ['ip' => $nv['IPAddress'] ?? '', 'mac' => strtolower($nv['MacAddress'] ?? '')];
+    }
+    $labels = (array)json_decode($parts[3], true);
+    $r[$name] = ['name' => $name, 'state' => (string)json_decode($parts[1]), 'image' => (string)json_decode($parts[2]),
+                 'router' => $labels['vmnetworks.router'] ?? '', 'networks' => $nets];
+  }
+  ksort($r, SORT_NATURAL | SORT_FLAG_CASE);
+  return $r;
+}
+
+function vmn_docker_net_exists(string $dn): bool {
+  vmn_run(['docker', 'network', 'inspect', $dn], $rc);
+  return $rc === 0;
+}
+
+function vmn_docker_net_info(string $dn): ?array {
+  $out = vmn_run(['docker', 'network', 'inspect', '--format', '{{json .}}', $dn], $rc);
+  if ($rc !== 0) return null;
+  $j = json_decode($out, true);
+  return is_array($j) ? $j : null;
+}
+
+function vmn_docker_used_ips(string $dn): array {
+  $info = vmn_docker_net_info($dn);
+  $ips = [];
+  foreach ((array)($info['Containers'] ?? []) as $c) {
+    if (!empty($c['IPv4Address'])) $ips[] = explode('/', $c['IPv4Address'])[0];
+  }
+  return $ips;
+}
+
+function vmn_docker_autostart_list(): array {
+  if (!is_file(VMN_DOCKER_AUTOSTART)) return [];
+  $r = [];
+  foreach (vmn_lines((string)file_get_contents(VMN_DOCKER_AUTOSTART)) as $l) $r[] = preg_split('/\s+/', $l)[0];
+  return $r;
+}
+
+/* ------------------------------------------------------------------ */
+/* Modèle unifié des réseaux                                           */
+/* ------------------------------------------------------------------ */
+
+/** Charge tous les réseaux libvirt dans un format unifié pour l'interface. */
+function vmn_networks(?array $cfg = null): array {
+  $cfg = $cfg ?? vmn_cfg_load();
+  $r = [];
+  foreach (vmn_net_names() as $name) {
+    try { $p = vmn_parse_net_xml(vmn_net_xml($name)); } catch (VmnError $e) { continue; }
+    $info = vmn_net_info($name);
+    $meta = $cfg['networks'][$name] ?? [];
+    $n = [
+      'id' => 'net:' . $name, 'name' => $name, 'uuid' => $p['uuid'],
+      'bridge' => $p['bridge'] ?: $info['bridge'], 'mode' => $p['mode'],
+      'active' => $info['active'], 'autostart' => $info['autostart'],
+      'system' => in_array($name, VMN_SYSTEM_NETS, true),
+      'description' => (string)($meta['description'] ?? ''),
+      'subnet' => '', 'host_ip' => '', 'services_by' => 'none',
+      'dhcp' => ['enabled' => false, 'start' => '', 'end' => '', 'hosts' => []],
+      'dns' => ['domain' => '', 'hosts' => []],
+      'docker_range' => (string)($meta['docker_range'] ?? ''),
+      'docker_network' => '', 'leases' => [],
+    ];
+    if ($p['ip']) {
+      $n['subnet'] = $p['ip']['cidr'];
+      $n['host_ip'] = $p['ip']['address'];
+      $n['services_by'] = 'libvirt';
+      if ($p['dhcp']) {
+        $n['dhcp'] = ['enabled' => $p['dhcp']['start'] !== '', 'start' => $p['dhcp']['start'],
+                      'end' => $p['dhcp']['end'], 'hosts' => $p['dhcp']['hosts']];
+      }
+      $n['dns']['domain'] = $p['domain'];
+      foreach ($p['dns_hosts'] as $h) foreach ($h['names'] as $hn) $n['dns']['hosts'][] = ['ip' => $h['ip'], 'name' => $hn];
+    } elseif ($p['mode'] === 'l2') {
+      $n['subnet'] = (string)($meta['subnet'] ?? '');
+      $sv = $meta['services'] ?? [];
+      $n['dhcp'] = array_replace(['enabled' => false, 'start' => '', 'end' => '', 'hosts' => []], (array)($sv['dhcp'] ?? []));
+      $n['dns'] = array_replace(['domain' => '', 'hosts' => []], (array)($sv['dns'] ?? []));
+      $rt = vmn_services_router($cfg, $name);
+      if ($rt !== '') $n['services_by'] = 'router:' . $rt;
+    }
+    if ($n['subnet'] !== '' && $n['docker_range'] === '') {
+      try { $n['docker_range'] = vmn_default_docker_range(vmn_cidr($n['subnet'])); } catch (VmnError $e) {}
+    }
+    $r[$name] = $n;
+  }
+  return $r;
+}
+
+/** Routeur qui fournit DHCP/DNS à un réseau de niveau 2 (le premier relié). */
+function vmn_services_router(array $cfg, string $net): string {
+  $ids = array_keys($cfg['routers']);
+  natsort($ids);
+  foreach ($ids as $id) if (isset($cfg['routers'][$id]['links'][$net])) return (string)$id;
+  return '';
+}
+
+function vmn_get_network(string $name, ?array $cfg = null): array {
+  $nets = vmn_networks($cfg);
+  if (!isset($nets[$name])) throw new VmnError("Réseau introuvable : $name");
+  return $nets[$name];
+}
+
+/** Sous-réseaux déjà utilisés (hôte, libvirt, Docker) pour éviter les chevauchements. */
+function vmn_used_subnets(array $cfg, string $exceptNet = ''): array {
+  $used = [];
+  $nets = vmn_networks($cfg);
+  // Les ponts des réseaux libvirt sont comptés plus bas, par réseau (et le réseau modifié est exclu).
+  $netBridges = array_filter(array_map(fn($n) => $n['bridge'], $nets));
+  foreach (vmn_host_addrs() as $ifc => $list) {
+    if ($ifc === 'lo' || in_array($ifc, $netBridges, true)) continue;
+    foreach ($list as $a) {
+      if (str_starts_with($a['ip'], '169.254.')) continue;
+      try { $used[] = ['what' => "interface $ifc", 'c' => vmn_cidr($a['ip'] . '/' . $a['prefix'])]; } catch (VmnError $e) {}
+    }
+  }
+  foreach ($nets as $n) {
+    if ($n['name'] === $exceptNet || $n['subnet'] === '') continue;
+    $used[] = ['what' => "réseau {$n['name']}", 'c' => vmn_cidr($n['subnet'])];
+  }
+  if (vmn_docker_ok()) {
+    $out = vmn_run(['docker', 'network', 'ls', '-q'], $rc);
+    if ($rc === 0 && trim($out) !== '') {
+      $o = vmn_run(array_merge(['docker', 'network', 'inspect', '--format', '{{.Name}}|{{range .IPAM.Config}}{{.Subnet}} {{end}}'], vmn_lines($out)));
+      foreach (explode("\n", $o) as $l) {
+        [$dn, $subs] = array_pad(explode('|', $l, 2), 2, '');
+        if ($exceptNet !== '' && $dn === VMN_DOCKER_PREFIX . $exceptNet) continue;
+        foreach (preg_split('/\s+/', trim($subs)) as $s) {
+          if (strpos($s, '.') === false) continue;
+          try { $used[] = ['what' => "réseau Docker $dn", 'c' => vmn_cidr($s)]; } catch (VmnError $e) {}
+        }
+      }
+    }
+  }
+  return $used;
+}
+
+function vmn_next_bridge(): string {
+  $exist = vmn_existing_ifaces();
+  foreach (vmn_networks() as $n) $exist[] = $n['bridge'];
+  for ($i = 1; $i < 200; $i++) if (!in_array("virbr$i", $exist, true)) return "virbr$i";
+  throw new VmnError("Aucun nom de pont libre.");
+}
+
+/**
+ * Valide et normalise les paramètres d'un réseau (création ou modification).
+ * Renvoie un tableau prêt pour vmn_build_net_xml() + les métadonnées du plugin.
+ */
+function vmn_normalize_net_params(array $in, array $cfg, ?array $existing = null): array {
+  $name = $existing ? $existing['name'] : vmn_valid_net_name((string)($in['name'] ?? ''));
+  $mode = (string)($in['mode'] ?? ($existing['mode'] ?? 'isolated'));
+  if (!in_array($mode, ['isolated', 'nat', 'route', 'l2'], true)) throw new VmnError("Mode de réseau inconnu : $mode");
+  $c = vmn_cidr((string)($in['subnet'] ?? ''));
+  if ($c['prefix'] < 16 || $c['prefix'] > 29) throw new VmnError("Choisissez un sous-réseau entre /16 et /29.");
+  foreach (vmn_used_subnets($cfg, $name) as $u) {
+    if (vmn_overlap($c, $u['c'])) throw new VmnError("Le sous-réseau {$c['cidr']} chevauche {$u['what']} ({$u['c']['cidr']}).");
+  }
+  $docker = trim((string)($in['docker_range'] ?? ''));
+  if ($docker === '') $docker = vmn_default_docker_range($c);
+  if ($docker !== '') {
+    $dc = vmn_cidr($docker);
+    if ($dc['net'] < $c['net'] || $dc['bcast'] > $c['bcast']) throw new VmnError("La plage Docker doit être dans le sous-réseau.");
+    $docker = $dc['cidr'];
+  }
+  $hostIp = '';
+  if ($mode !== 'l2') {
+    $hostIp = trim((string)($in['host_ip'] ?? '')) ?: vmn_int2ip($c['net'] + 1);
+    if (!vmn_host_in_cidr($hostIp, $c)) throw new VmnError("L'adresse de la passerelle doit être dans le sous-réseau.");
+  }
+  $dEnabled = vmn_bool($in['dhcp_enabled'] ?? true);
+  $def = vmn_default_dhcp($c, $docker);
+  $dStart = trim((string)($in['dhcp_start'] ?? '')) ?: $def['start'];
+  $dEnd = trim((string)($in['dhcp_end'] ?? '')) ?: $def['end'];
+  if ($dEnabled) {
+    if (!vmn_host_in_cidr($dStart, $c) || !vmn_host_in_cidr($dEnd, $c)) throw new VmnError("La plage DHCP doit être dans le sous-réseau.");
+    if (vmn_ip2int($dStart) > vmn_ip2int($dEnd)) throw new VmnError("Début de plage DHCP après la fin.");
+    if ($hostIp !== '' && vmn_ip2int($hostIp) >= vmn_ip2int($dStart) && vmn_ip2int($hostIp) <= vmn_ip2int($dEnd))
+      throw new VmnError("La passerelle ($hostIp) ne doit pas être dans la plage DHCP.");
+    if ($docker !== '') {
+      $dc = vmn_cidr($docker);
+      if (vmn_ip2int($dEnd) >= $dc['net'] && vmn_ip2int($dStart) <= $dc['bcast'])
+        throw new VmnError("La plage DHCP chevauche la plage réservée à Docker ($docker).");
+    }
+  }
+  $domain = vmn_valid_domain((string)($in['domain'] ?? ''));
+  // Réservations et entrées DNS existantes : on garde celles qui restent dans le sous-réseau.
+  $hosts = [];
+  $dnsHosts = [];
+  if ($existing) {
+    foreach ($existing['dhcp']['hosts'] as $h) if ($h['ip'] === '' || vmn_in_cidr($h['ip'], $c)) $hosts[] = $h;
+    foreach ($existing['dns']['hosts'] as $h) if (vmn_in_cidr($h['ip'], $c)) $dnsHosts[] = $h;
+  }
+  return [
+    'name' => $name, 'uuid' => $existing['uuid'] ?? '', 'mode' => $mode,
+    'bridge' => $existing ? $existing['bridge'] : vmn_next_bridge(),
+    'subnet' => $c['cidr'], 'prefix' => $c['prefix'], 'host_ip' => $hostIp,
+    'dhcp' => ['enabled' => $dEnabled, 'start' => $dStart, 'end' => $dEnd, 'hosts' => $hosts],
+    'domain' => $domain, 'dns_hosts_flat' => $dnsHosts,
+    'docker_range' => $docker, 'description' => mb_substr(trim((string)($in['description'] ?? ($existing['description'] ?? ''))), 0, 200),
+    'autostart' => vmn_bool($in['autostart'] ?? ($existing['autostart'] ?? true)),
+  ];
+}
+
+function vmn_group_dns(array $flat): array {
+  $g = [];
+  foreach ($flat as $h) $g[$h['ip']][] = $h['name'];
+  $r = [];
+  foreach ($g as $ip => $names) $r[] = ['ip' => $ip, 'names' => array_values(array_unique($names))];
+  return $r;
+}
+
+/** Enregistre les paramètres normalisés : XML libvirt + métadonnées du plugin. */
+function vmn_apply_net(array $p, array &$cfg): void {
+  $xml = vmn_build_net_xml([
+    'name' => $p['name'], 'uuid' => $p['uuid'], 'bridge' => $p['bridge'], 'mode' => $p['mode'],
+    'host_ip' => $p['host_ip'], 'prefix' => $p['prefix'], 'dhcp' => $p['dhcp'],
+    'domain' => $p['domain'], 'dns_hosts' => vmn_group_dns($p['dns_hosts_flat']),
+  ]);
+  vmn_net_define($xml);
+  $meta = $cfg['networks'][$p['name']] ?? [];
+  $meta['docker_range'] = $p['docker_range'];
+  $meta['description'] = $p['description'];
+  if ($p['mode'] === 'l2') {
+    $meta['subnet'] = $p['subnet'];
+    $meta['services'] = [
+      'dhcp' => $p['dhcp'],
+      'dns' => ['domain' => $p['domain'], 'hosts' => $p['dns_hosts_flat']],
+    ];
+  } else {
+    unset($meta['subnet'], $meta['services']);
+  }
+  $cfg['networks'][$p['name']] = $meta;
+}
+
+/* ------------------------------------------------------------------ */
+/* Actions sur les réseaux                                             */
+/* ------------------------------------------------------------------ */
+
+function vmn_create_network(array $in): array {
+  if (!vmn_libvirt_ok()) throw new VmnError("Le service VM (libvirt) n'est pas démarré.");
+  $cfg = vmn_cfg_load();
+  $p = vmn_normalize_net_params($in, $cfg, null);
+  if (in_array($p['name'], vmn_net_names(), true)) throw new VmnError("Un réseau « {$p['name']} » existe déjà.");
+  vmn_apply_net($p, $cfg);
+  vmn_must(['virsh', 'net-start', $p['name']], "Démarrage du réseau {$p['name']}");
+  if ($p['autostart']) vmn_run(['virsh', 'net-autostart', $p['name']]);
+  vmn_cfg_save($cfg);
+  vmn_log("réseau créé: {$p['name']} ({$p['mode']}, {$p['subnet']}, {$p['bridge']})");
+  return ['name' => $p['name'], 'bridge' => $p['bridge']];
+}
+
+function vmn_update_network(array $in): array {
+  $cfg = vmn_cfg_load();
+  $name = vmn_valid_net_name((string)($in['name'] ?? ''));
+  $old = vmn_get_network($name, $cfg);
+  if ($old['system']) throw new VmnError("Le réseau « $name » est géré par Unraid : modifiez seulement ses réservations et entrées DNS.");
+  if (!in_array($old['mode'], ['isolated', 'nat', 'route', 'l2'], true))
+    throw new VmnError("Ce réseau a une configuration avancée que le plugin ne sait pas modifier.");
+  $p = vmn_normalize_net_params($in, $cfg, $old);
+  $structural = ($p['mode'] !== $old['mode'] || $p['subnet'] !== $old['subnet'] || $p['host_ip'] !== $old['host_ip']);
+  if ($structural) {
+    $links = array_keys($cfg['docker_links']['net:' . $name] ?? []);
+    $routers = array_keys(array_filter($cfg['routers'], fn($r) => isset($r['links'][$name])));
+    if ($links || $routers) {
+      throw new VmnError("Déconnectez d'abord les conteneurs (" . implode(', ', $links ?: ['—']) .
+        ") et routeurs (" . implode(', ', $routers ?: ['—']) . ") avant de changer le mode ou le sous-réseau.");
+    }
+  }
+  vmn_apply_net($p, $cfg);
+  vmn_run(['virsh', 'net-autostart', $name, ...($p['autostart'] ? [] : ['--disable'])]);
+  if ($old['active']) {
+    // Redémarre le réseau pour appliquer, puis rebranche les VM allumées.
+    vmn_run(['virsh', 'net-destroy', $name]);
+    vmn_must(['virsh', 'net-start', $name], "Redémarrage du réseau $name");
+    vmn_reattach_taps($p['bridge']);
+  }
+  if (vmn_docker_ok() && vmn_docker_net_exists(VMN_DOCKER_PREFIX . $name)) {
+    if ($structural) {
+      // Aucun conteneur relié (vérifié plus haut) : l'ancien réseau Docker n'a plus de sens.
+      vmn_run(['docker', 'network', 'rm', VMN_DOCKER_PREFIX . $name]);
+    } elseif ($p['docker_range'] !== $old['docker_range']) {
+      vmn_recreate_docker_network($name, $cfg);
+    }
+  }
+  vmn_cfg_save($cfg);
+  vmn_regen_routers_for($name, $cfg);
+  return ['name' => $name, 'restarted' => $old['active']];
+}
+
+function vmn_delete_network(string $name): array {
+  $cfg = vmn_cfg_load();
+  vmn_valid_net_name($name);
+  $n = vmn_get_network($name, $cfg);
+  if ($n['system']) throw new VmnError("Le réseau « $name » est géré par Unraid et ne peut pas être supprimé ici.");
+  $vms = [];
+  foreach (vmn_vm_names() as $vm) foreach (vmn_domiflist($vm) as $if) if ($if['source'] === $n['bridge'] || $if['source'] === $name) $vms[] = $vm;
+  if ($vms) throw new VmnError("Des VM sont encore reliées à ce réseau : " . implode(', ', array_unique($vms)) . ". Déconnectez-les d'abord.");
+  // Détache les conteneurs et routeurs
+  foreach (array_keys($cfg['docker_links']['net:' . $name] ?? []) as $ct) {
+    vmn_run(['docker', 'network', 'disconnect', '-f', VMN_DOCKER_PREFIX . $name, $ct]);
+  }
+  unset($cfg['docker_links']['net:' . $name]);
+  $touched = [];
+  foreach ($cfg['routers'] as $id => &$rt) {
+    if (isset($rt['links'][$name])) {
+      vmn_run(['docker', 'network', 'disconnect', '-f', VMN_DOCKER_PREFIX . $name, VMN_ROUTER_PREFIX . $id]);
+      unset($rt['links'][$name]);
+      $touched[] = $id;
+    }
+  }
+  unset($rt);
+  if (vmn_docker_ok() && vmn_docker_net_exists(VMN_DOCKER_PREFIX . $name)) vmn_run(['docker', 'network', 'rm', VMN_DOCKER_PREFIX . $name]);
+  if ($n['active']) vmn_run(['virsh', 'net-destroy', $name]);
+  vmn_must(['virsh', 'net-undefine', $name], "Suppression du réseau $name");
+  unset($cfg['networks'][$name], $cfg['layout']['net:' . $name]);
+  vmn_cfg_save($cfg);
+  foreach ($touched as $id) vmn_write_router_files($id, $cfg);
+  vmn_log("réseau supprimé: $name");
+  return ['name' => $name];
+}
+
+function vmn_set_network_state(string $name, string $op): array {
+  vmn_valid_net_name($name);
+  $n = vmn_get_network($name);
+  switch ($op) {
+    case 'start':
+      vmn_must(['virsh', 'net-start', $name], "Démarrage du réseau $name");
+      vmn_reattach_taps($n['bridge']);
+      break;
+    case 'stop':
+      if ($n['system']) throw new VmnError("Le réseau « $name » est géré par Unraid.");
+      vmn_must(['virsh', 'net-destroy', $name], "Arrêt du réseau $name");
+      break;
+    case 'autostart_on':
+      vmn_must(['virsh', 'net-autostart', $name], "Démarrage auto");
+      break;
+    case 'autostart_off':
+      vmn_must(['virsh', 'net-autostart', $name, '--disable'], "Démarrage auto");
+      break;
+    default:
+      throw new VmnError("Opération inconnue.");
+  }
+  return ['name' => $name, 'op' => $op];
+}
+
+/* ------------------------------------------------------------------ */
+/* DHCP : réservations (IP fixe par adresse MAC)                       */
+/* ------------------------------------------------------------------ */
+
+function vmn_ip_conflicts(array $n, string $ip, string $exceptMac = ''): void {
+  $c = vmn_cidr($n['subnet']);
+  if (!vmn_host_in_cidr($ip, $c)) throw new VmnError("L'adresse $ip n'est pas dans le sous-réseau {$n['subnet']}.");
+  if ($ip === $n['host_ip']) throw new VmnError("$ip est l'adresse de la passerelle.");
+  if ($n['docker_range'] !== '' && vmn_in_cidr($ip, vmn_cidr($n['docker_range'])))
+    throw new VmnError("$ip est dans la plage réservée aux conteneurs Docker ({$n['docker_range']}).");
+  foreach ($n['dhcp']['hosts'] as $h) {
+    if ($h['ip'] === $ip && $h['mac'] !== $exceptMac) throw new VmnError("$ip est déjà réservée pour {$h['mac']}.");
+  }
+}
+
+function vmn_add_dhcp_host(string $net, string $mac, string $ip, string $hostname = ''): array {
+  $cfg = vmn_cfg_load();
+  $n = vmn_get_network(vmn_valid_net_name($net), $cfg);
+  if ($n['subnet'] === '') throw new VmnError("Ce réseau n'a pas de sous-réseau défini.");
+  $mac = vmn_valid_mac($mac);
+  vmn_ip2int($ip);
+  $hostname = $hostname !== '' ? vmn_valid_hostname($hostname) : '';
+  foreach ($n['dhcp']['hosts'] as $h) if ($h['mac'] === $mac) throw new VmnError("Une réservation existe déjà pour $mac : supprimez-la d'abord.");
+  vmn_ip_conflicts($n, $ip, $mac);
+  if ($n['services_by'] === 'libvirt') {
+    $d = new DOMDocument();
+    $e = $d->createElement('host');
+    $e->setAttribute('mac', $mac);
+    $e->setAttribute('ip', $ip);
+    if ($hostname !== '') $e->setAttribute('name', $hostname);
+    $xml = $d->saveXML($e);
+    vmn_must(['virsh', 'net-update', $net, 'add-last', 'ip-dhcp-host', $xml, '--config', ...($n['active'] ? ['--live'] : [])],
+      "Ajout de la réservation");
+  } else {
+    $cfg['networks'][$net]['services']['dhcp']['hosts'][] = ['mac' => $mac, 'ip' => $ip, 'name' => $hostname];
+    vmn_cfg_save($cfg);
+    vmn_regen_routers_for($net, $cfg);
+  }
+  return ['net' => $net, 'mac' => $mac, 'ip' => $ip];
+}
+
+function vmn_del_dhcp_host(string $net, string $mac): array {
+  $cfg = vmn_cfg_load();
+  $n = vmn_get_network(vmn_valid_net_name($net), $cfg);
+  $mac = vmn_valid_mac($mac);
+  $found = null;
+  foreach ($n['dhcp']['hosts'] as $h) if ($h['mac'] === $mac) $found = $h;
+  if (!$found) throw new VmnError("Aucune réservation pour $mac.");
+  if ($n['services_by'] === 'libvirt') {
+    $d = new DOMDocument();
+    $e = $d->createElement('host');
+    $e->setAttribute('mac', $mac);
+    if ($found['ip'] !== '') $e->setAttribute('ip', $found['ip']);
+    if ($found['name'] !== '') $e->setAttribute('name', $found['name']);
+    vmn_must(['virsh', 'net-update', $net, 'delete', 'ip-dhcp-host', $d->saveXML($e), '--config', ...($n['active'] ? ['--live'] : [])],
+      "Suppression de la réservation");
+  } else {
+    $list = $cfg['networks'][$net]['services']['dhcp']['hosts'] ?? [];
+    $cfg['networks'][$net]['services']['dhcp']['hosts'] = array_values(array_filter($list, fn($h) => strtolower($h['mac']) !== $mac));
+    vmn_cfg_save($cfg);
+    vmn_regen_routers_for($net, $cfg);
+  }
+  return ['net' => $net, 'mac' => $mac];
+}
+
+/** Supprime les réservations liées à une MAC dans tous les réseaux (quand on déconnecte une VM). */
+function vmn_forget_mac(string $mac): void {
+  foreach (vmn_networks() as $n) {
+    foreach ($n['dhcp']['hosts'] as $h) {
+      if ($h['mac'] === $mac) { try { vmn_del_dhcp_host($n['name'], $mac); } catch (VmnError $e) {} }
+    }
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* DNS interne                                                         */
+/* ------------------------------------------------------------------ */
+
+function vmn_add_dns_host(string $net, string $ip, string $hostname): array {
+  $cfg = vmn_cfg_load();
+  $n = vmn_get_network(vmn_valid_net_name($net), $cfg);
+  if ($n['subnet'] === '') throw new VmnError("Ce réseau n'a pas de sous-réseau défini.");
+  $hostname = vmn_valid_hostname($hostname);
+  vmn_ip2int($ip);
+  if (!vmn_in_cidr($ip, vmn_cidr($n['subnet']))) throw new VmnError("$ip n'est pas dans le sous-réseau {$n['subnet']}.");
+  foreach ($n['dns']['hosts'] as $h) if ($h['name'] === $hostname) throw new VmnError("Le nom « $hostname » existe déjà ({$h['ip']}).");
+  if ($n['services_by'] === 'libvirt') {
+    // libvirt gère les entrées par adresse IP : on remplace l'entrée complète.
+    $names = [$hostname];
+    foreach ($n['dns']['hosts'] as $h) if ($h['ip'] === $ip) $names[] = $h['name'];
+    if (count($names) > 1) vmn_run(['virsh', 'net-update', $net, 'delete', 'dns-host', vmn_dns_xml($ip, array_slice($names, 1)), '--config', ...($n['active'] ? ['--live'] : [])]);
+    vmn_must(['virsh', 'net-update', $net, 'add-last', 'dns-host', vmn_dns_xml($ip, array_reverse($names)), '--config', ...($n['active'] ? ['--live'] : [])],
+      "Ajout de l'entrée DNS");
+  } else {
+    $cfg['networks'][$net]['services']['dns']['hosts'][] = ['ip' => $ip, 'name' => $hostname];
+    vmn_cfg_save($cfg);
+    vmn_regen_routers_for($net, $cfg);
+  }
+  return ['net' => $net, 'ip' => $ip, 'name' => $hostname];
+}
+
+function vmn_del_dns_host(string $net, string $ip, string $hostname): array {
+  $cfg = vmn_cfg_load();
+  $n = vmn_get_network(vmn_valid_net_name($net), $cfg);
+  $hostname = strtolower(trim($hostname));
+  if ($n['services_by'] === 'libvirt') {
+    $names = [];
+    foreach ($n['dns']['hosts'] as $h) if ($h['ip'] === $ip) $names[] = $h['name'];
+    if (!in_array($hostname, $names, true)) throw new VmnError("Entrée DNS introuvable.");
+    vmn_must(['virsh', 'net-update', $net, 'delete', 'dns-host', vmn_dns_xml($ip, $names), '--config', ...($n['active'] ? ['--live'] : [])],
+      "Suppression de l'entrée DNS");
+    $rest = array_values(array_diff($names, [$hostname]));
+    if ($rest) vmn_run(['virsh', 'net-update', $net, 'add-last', 'dns-host', vmn_dns_xml($ip, $rest), '--config', ...($n['active'] ? ['--live'] : [])]);
+  } else {
+    $list = $cfg['networks'][$net]['services']['dns']['hosts'] ?? [];
+    $cfg['networks'][$net]['services']['dns']['hosts'] = array_values(array_filter($list, fn($h) => !($h['ip'] === $ip && $h['name'] === $hostname)));
+    vmn_cfg_save($cfg);
+    vmn_regen_routers_for($net, $cfg);
+  }
+  return ['net' => $net, 'ip' => $ip, 'name' => $hostname];
+}
+
+function vmn_dns_xml(string $ip, array $names): string {
+  $d = new DOMDocument();
+  $h = $d->createElement('host');
+  $h->setAttribute('ip', $ip);
+  foreach ($names as $n) { $e = $d->createElement('hostname'); $e->appendChild($d->createTextNode($n)); $h->appendChild($e); }
+  return $d->saveXML($h);
+}
+
+/* ------------------------------------------------------------------ */
+/* Baux DHCP (statut)                                                  */
+/* ------------------------------------------------------------------ */
+
+function vmn_leases(array $n, array $cfg): array {
+  $r = [];
+  if ($n['services_by'] === 'libvirt' && $n['bridge'] !== '') {
+    $f = VMN_LIBVIRT_STATUS_DIR . '/' . $n['bridge'] . '.status';
+    if (is_file($f)) {
+      foreach ((array)json_decode((string)file_get_contents($f), true) as $l) {
+        $r[] = ['mac' => strtolower($l['mac-address'] ?? ''), 'ip' => $l['ip-address'] ?? '',
+                'hostname' => $l['hostname'] ?? '', 'expiry' => (int)($l['expiry-time'] ?? 0)];
+      }
+    }
+  } elseif (str_starts_with($n['services_by'], 'router:') && vmn_docker_ok() && $n['subnet'] !== '') {
+    $id = substr($n['services_by'], 7);
+    $out = vmn_run(['docker', 'exec', VMN_ROUTER_PREFIX . $id, 'cat', '/tmp/dnsmasq.leases'], $rc);
+    if ($rc === 0) {
+      $c = vmn_cidr($n['subnet']);
+      foreach (vmn_lines($out) as $l) {
+        $f = preg_split('/\s+/', $l);
+        if (count($f) >= 4 && filter_var($f[2], FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) && vmn_in_cidr($f[2], $c)) {
+          $r[] = ['mac' => strtolower($f[1]), 'ip' => $f[2], 'hostname' => $f[3] === '*' ? '' : $f[3], 'expiry' => (int)$f[0]];
+        }
+      }
+    }
+  }
+  return $r;
+}
+
+/* ------------------------------------------------------------------ */
+/* Liens VM <-> réseau                                                 */
+/* ------------------------------------------------------------------ */
+
+/** Résout une cible « net:nom » ou « br:pont » en nom de pont. */
+function vmn_resolve_target(string $target, array $cfg): array {
+  if (str_starts_with($target, 'net:')) {
+    $n = vmn_get_network(vmn_valid_net_name(substr($target, 4)), $cfg);
+    if (!$n['active']) throw new VmnError("Le réseau « {$n['name']} » est arrêté : démarrez-le d'abord.");
+    return ['kind' => 'net', 'bridge' => $n['bridge'], 'net' => $n];
+  }
+  if (str_starts_with($target, 'br:')) {
+    $br = substr($target, 3);
+    if (!preg_match('/^[A-Za-z0-9_.-]{1,15}$/', $br) || !is_dir(VMN_SYS_NET . "/$br/bridge")) throw new VmnError("Pont introuvable : $br");
+    return ['kind' => 'br', 'bridge' => $br, 'net' => null];
+  }
+  throw new VmnError("Cible de connexion inconnue.");
+}
+
+function vmn_link_vm(string $vm, string $target, string $reserveIp = '', string $model = 'virtio'): array {
+  $cfg = vmn_cfg_load();
+  if (!vmn_vm_exists($vm)) throw new VmnError("VM introuvable : $vm");
+  if (!in_array($model, ['virtio', 'virtio-net', 'e1000', 'e1000e', 'rtl8139', 'vmxnet3'], true)) $model = 'virtio';
+  $t = vmn_resolve_target($target, $cfg);
+  $mac = vmn_random_mac();
+  $running = vmn_domstate($vm) === 'running';
+  if ($reserveIp !== '') {
+    if (!$t['net'] || $t['net']['subnet'] === '') throw new VmnError("Ce réseau ne gère pas de réservations DHCP.");
+    vmn_ip2int($reserveIp);
+    vmn_ip_conflicts($t['net'], $reserveIp);
+  }
+  vmn_must(['virsh', 'attach-interface', '--domain', $vm, '--type', 'bridge', '--source', $t['bridge'],
+            '--model', $model, '--mac', $mac, '--config', ...($running ? ['--live'] : [])],
+    "Connexion de la VM « $vm »");
+  if ($reserveIp !== '') vmn_add_dhcp_host($t['net']['name'], $mac, $reserveIp, vmn_hostname_from($vm));
+  vmn_log("VM reliée: $vm -> {$t['bridge']} ($mac)");
+  return ['vm' => $vm, 'mac' => $mac, 'bridge' => $t['bridge'], 'live' => $running];
+}
+
+function vmn_unlink_vm(string $vm, string $mac): array {
+  if (!vmn_vm_exists($vm)) throw new VmnError("VM introuvable : $vm");
+  $mac = vmn_valid_mac($mac);
+  $if = null;
+  foreach (vmn_domiflist($vm) as $i) if ($i['mac'] === $mac) $if = $i;
+  if (!$if) throw new VmnError("Interface $mac introuvable sur la VM.");
+  $type = $if['type'] === 'network' ? 'network' : 'bridge';
+  $running = vmn_domstate($vm) === 'running';
+  vmn_must(['virsh', 'detach-interface', '--domain', $vm, '--type', $type, '--mac', $mac, '--config', ...($running ? ['--live'] : [])],
+    "Déconnexion de la VM « $vm »");
+  vmn_forget_mac($mac);
+  vmn_log("VM déconnectée: $vm ($mac)");
+  return ['vm' => $vm, 'mac' => $mac];
+}
+
+/* ------------------------------------------------------------------ */
+/* Liens conteneur Docker <-> réseau                                   */
+/* ------------------------------------------------------------------ */
+
+/** Passerelle déclarée au réseau Docker macvlan (adresse de l'hôte, sinon une adresse réservée en fin de plage). */
+function vmn_docker_gateway(array $n): string {
+  if ($n['host_ip'] !== '') return $n['host_ip'];
+  $c = vmn_cidr($n['subnet']);
+  return vmn_int2ip($c['bcast'] - 1);
+}
+
+function vmn_ensure_docker_network(array $n): string {
+  if (!vmn_docker_ok()) throw new VmnError("Le service Docker n'est pas démarré.");
+  if ($n['subnet'] === '') throw new VmnError("Définissez un sous-réseau pour « {$n['name']} » avant d'y relier des conteneurs.");
+  if (!$n['active']) throw new VmnError("Le réseau « {$n['name']} » est arrêté.");
+  $dn = VMN_DOCKER_PREFIX . $n['name'];
+  $info = vmn_docker_net_info($dn);
+  if ($info) {
+    $parent = $info['Options']['parent'] ?? '';
+    if ($parent !== $n['bridge']) throw new VmnError("Le réseau Docker $dn existe mais n'utilise pas le pont {$n['bridge']}.");
+    return $dn;
+  }
+  $args = ['docker', 'network', 'create', '-d', 'macvlan', '--subnet', $n['subnet'], '--gateway', vmn_docker_gateway($n)];
+  if ($n['docker_range'] !== '') array_push($args, '--ip-range', $n['docker_range']);
+  array_push($args, '-o', 'parent=' . $n['bridge'], '-o', 'macvlan_mode=bridge', '--label', 'vmnetworks.net=' . $n['name'], $dn);
+  vmn_must($args, "Création du réseau Docker $dn");
+  return $dn;
+}
+
+/** Recrée le réseau Docker d'un réseau (après changement de plage) et rebranche les conteneurs. */
+function vmn_recreate_docker_network(string $name, array &$cfg): void {
+  $dn = VMN_DOCKER_PREFIX . $name;
+  $members = [];
+  foreach ($cfg['docker_links']['net:' . $name] ?? [] as $ct => $ip) $members[$ct] = $ip;
+  foreach ($cfg['routers'] as $id => $rt) if (isset($rt['links'][$name])) $members[VMN_ROUTER_PREFIX . $id] = $rt['links'][$name];
+  foreach (array_keys($members) as $ct) vmn_run(['docker', 'network', 'disconnect', '-f', $dn, $ct]);
+  vmn_run(['docker', 'network', 'rm', $dn]);
+  $n = vmn_get_network($name, $cfg);
+  vmn_ensure_docker_network($n);
+  foreach ($members as $ct => $ip) vmn_run(['docker', 'network', 'connect', '--ip', $ip, $dn, $ct]);
+}
+
+/** Toutes les adresses déjà prises dans un réseau (pour choisir une IP libre). */
+function vmn_taken_ips(array $n, array $cfg): array {
+  $t = [$n['host_ip'], vmn_docker_gateway($n)];
+  foreach ($n['dhcp']['hosts'] as $h) $t[] = $h['ip'];
+  foreach ($cfg['docker_links']['net:' . $n['name']] ?? [] as $ip) $t[] = $ip;
+  foreach ($cfg['routers'] as $rt) if (isset($rt['links'][$n['name']])) $t[] = $rt['links'][$n['name']];
+  if (vmn_docker_ok()) foreach (vmn_docker_used_ips(VMN_DOCKER_PREFIX . $n['name']) as $ip) $t[] = $ip;
+  return array_values(array_filter(array_unique($t)));
+}
+
+function vmn_pick_ip(array $n, array $cfg, string $range): string {
+  $c = vmn_cidr($range);
+  $sub = vmn_cidr($n['subnet']);
+  $taken = array_flip(vmn_taken_ips($n, $cfg));
+  for ($i = max($c['net'], $sub['net'] + 1); $i <= min($c['bcast'], $sub['bcast'] - 1); $i++) {
+    $ip = vmn_int2ip($i);
+    if (!isset($taken[$ip])) return $ip;
+  }
+  throw new VmnError("Plus d'adresse libre dans $range.");
+}
+
+function vmn_link_container(string $container, string $target, string $ip = ''): array {
+  $cfg = vmn_cfg_load();
+  $container = vmn_valid_container_name($container);
+  if (!vmn_docker_ok()) throw new VmnError("Le service Docker n'est pas démarré.");
+  $cts = vmn_containers();
+  if (!isset($cts[$container])) throw new VmnError("Conteneur introuvable : $container");
+  if ($cts[$container]['router'] !== '') throw new VmnError("Utilisez les réglages du routeur pour le relier.");
+  if (str_starts_with($target, 'br:')) {
+    // Pont de l'hôte (br0, VLAN) : on utilise le réseau Docker personnalisé créé par Unraid.
+    $br = substr($target, 3);
+    if (!vmn_docker_net_exists($br)) throw new VmnError("Unraid n'a pas de réseau Docker « $br ». Activez-le dans Réglages → Docker (réseaux personnalisés).");
+    $args = ['docker', 'network', 'connect'];
+    if ($ip !== '') { vmn_ip2int($ip); array_push($args, '--ip', $ip); }
+    vmn_must(array_merge($args, [$br, $container]), "Connexion du conteneur");
+    $cfg['docker_links'][$target][$container] = $ip;
+    vmn_cfg_save($cfg);
+    return ['container' => $container, 'target' => $target, 'ip' => $ip];
+  }
+  $t = vmn_resolve_target($target, $cfg);
+  $n = $t['net'];
+  $dn = vmn_ensure_docker_network($n);
+  if ($ip === '') {
+    $ip = vmn_pick_ip($n, $cfg, $n['docker_range'] !== '' ? $n['docker_range'] : $n['subnet']);
+  } else {
+    if (!vmn_host_in_cidr($ip, vmn_cidr($n['subnet']))) throw new VmnError("$ip n'est pas dans {$n['subnet']}.");
+    if (in_array($ip, vmn_taken_ips($n, $cfg), true)) throw new VmnError("$ip est déjà utilisée.");
+  }
+  vmn_must(['docker', 'network', 'connect', '--ip', $ip, $dn, $container], "Connexion du conteneur « $container »");
+  $cfg['docker_links'][$target][$container] = $ip;
+  vmn_cfg_save($cfg);
+  // Entrée DNS automatique : le conteneur devient joignable par son nom.
+  if ($n['services_by'] !== 'none') {
+    try { vmn_add_dns_host($n['name'], $ip, vmn_hostname_from($container)); } catch (VmnError $e) {}
+  }
+  vmn_log("conteneur relié: $container -> {$n['name']} ($ip)");
+  return ['container' => $container, 'target' => $target, 'ip' => $ip];
+}
+
+function vmn_unlink_container(string $container, string $target): array {
+  $cfg = vmn_cfg_load();
+  $container = vmn_valid_container_name($container);
+  $ip = $cfg['docker_links'][$target][$container] ?? null;
+  $dn = str_starts_with($target, 'br:') ? substr($target, 3) : VMN_DOCKER_PREFIX . substr($target, 4);
+  vmn_run(['docker', 'network', 'disconnect', '-f', $dn, $container]);
+  unset($cfg['docker_links'][$target][$container]);
+  if (empty($cfg['docker_links'][$target])) unset($cfg['docker_links'][$target]);
+  vmn_cfg_save($cfg);
+  if ($ip && str_starts_with($target, 'net:')) {
+    try { vmn_del_dns_host(substr($target, 4), $ip, vmn_hostname_from($container)); } catch (VmnError $e) {}
+  }
+  return ['container' => $container, 'target' => $target];
+}
+
+/* ------------------------------------------------------------------ */
+/* Routeurs virtuels (conteneur dnsmasq + iptables)                    */
+/* ------------------------------------------------------------------ */
+
+function vmn_router_dir(string $id): string {
+  return VMN_RUN_DIR . '/routers/' . $id;
+}
+
+function vmn_ensure_router_image(): void {
+  vmn_run(['docker', 'image', 'inspect', VMN_ROUTER_IMAGE], $rc);
+  if ($rc === 0) return;
+  vmn_must(['docker', 'build', '-t', VMN_ROUTER_IMAGE, VMN_PLUGIN_DIR . '/router'],
+    "Construction de l'image du routeur (Internet nécessaire la première fois)");
+}
+
+/** Génère dnsmasq.conf et router.env pour un routeur. */
+function vmn_write_router_files(string $id, array $cfg): void {
+  $rt = $cfg['routers'][$id] ?? null;
+  if (!$rt) return;
+  $dir = vmn_router_dir($id);
+  if (!is_dir($dir)) @mkdir($dir, 0755, true);
+  $nets = vmn_networks($cfg);
+  $conf = ["# Généré par le plugin vmnetworks - ne pas modifier", "bind-dynamic", "except-interface=lo",
+           "no-hosts", "dhcp-leasefile=/tmp/dnsmasq.leases", "dhcp-authoritative", "domain-needed", "bogus-priv"];
+  $subnets = [];
+  $masq = [];
+  foreach ($rt['links'] ?? [] as $net => $rip) {
+    $n = $nets[$net] ?? null;
+    if (!$n || $n['subnet'] === '') continue;
+    $subnets[] = $n['subnet'];
+    // Les machines de ce réseau n'ont pas ce routeur comme passerelle : sans masquerade,
+    // leurs réponses partiraient vers leur propre passerelle et seraient perdues.
+    if ($n['services_by'] !== 'router:' . $id) { $masq[] = $n['subnet']; continue; }
+    $tag = preg_replace('/[^A-Za-z0-9_]/', '_', $net);
+    $mask = vmn_netmask(vmn_cidr($n['subnet'])['prefix']);
+    if (!empty($n['dhcp']['enabled'])) $conf[] = "dhcp-range=set:$tag,{$n['dhcp']['start']},{$n['dhcp']['end']},$mask,12h";
+    elseif ($n['dhcp']['hosts']) $conf[] = "dhcp-range=set:$tag," . vmn_int2ip(vmn_cidr($n['subnet'])['net']) . ",static,$mask,12h";
+    $conf[] = "dhcp-option=tag:$tag,option:router,$rip";
+    $conf[] = "dhcp-option=tag:$tag,option:dns-server,$rip";
+    $dom = $n['dns']['domain'];
+    if ($dom !== '') { $conf[] = "domain=$dom,{$n['subnet']},local"; }
+    foreach ($n['dhcp']['hosts'] as $h) {
+      $conf[] = "dhcp-host={$h['mac']},{$h['ip']}" . ($h['name'] !== '' ? ",{$h['name']}" : '');
+    }
+    foreach ($n['dns']['hosts'] as $h) {
+      $conf[] = "host-record=" . ($dom !== '' ? "{$h['name']}.$dom,{$h['name']}" : $h['name']) . ",{$h['ip']}";
+    }
+  }
+  file_put_contents("$dir/dnsmasq.conf", implode("\n", $conf) . "\n");
+  $env = [
+    'NAT=' . (!empty($rt['nat']) ? '1' : '0'),
+    'FORWARD=' . (!empty($rt['forward']) ? '1' : '0'),
+    'SUBNETS="' . implode(' ', $subnets) . '"',
+    'MASQ_SUBNETS="' . implode(' ', $masq) . '"',
+    'UPLINK_GW="' . vmn_docker_bridge_gw() . '"',
+  ];
+  file_put_contents("$dir/router.env", implode("\n", $env) . "\n");
+}
+
+/** Passerelle du réseau Docker « bridge » : la sortie Internet des routeurs. */
+function vmn_docker_bridge_gw(): string {
+  static $gw = null;
+  if ($gw === null) {
+    $gw = '';
+    if (vmn_docker_ok()) {
+      $out = trim(vmn_run(['docker', 'network', 'inspect', '--format', '{{range .IPAM.Config}}{{.Gateway}} {{end}}', 'bridge'], $rc));
+      foreach (preg_split('/\s+/', $out) as $g) if ($rc === 0 && filter_var($g, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4)) { $gw = $g; break; }
+    }
+  }
+  return $gw;
+}
+
+function vmn_regen_routers_for(string $net, array $cfg): void {
+  foreach ($cfg['routers'] as $id => $rt) if (isset($rt['links'][$net])) vmn_write_router_files((string)$id, $cfg);
+}
+
+function vmn_router_run(string $id): void {
+  $name = VMN_ROUTER_PREFIX . $id;
+  vmn_run(['docker', 'container', 'inspect', $name], $rc);
+  if ($rc === 0) { vmn_run(['docker', 'start', $name]); return; }
+  vmn_must(['docker', 'run', '-d', '--name', $name, '--hostname', $name, '--restart', 'unless-stopped',
+            '--cap-add', 'NET_ADMIN', '--cap-add', 'NET_RAW', '--sysctl', 'net.ipv4.ip_forward=1',
+            '-v', vmn_router_dir($id) . ':/config:ro', '--label', 'vmnetworks.router=' . $id, VMN_ROUTER_IMAGE],
+    "Démarrage du routeur");
+}
+
+function vmn_create_router(array $in): array {
+  if (!vmn_docker_ok()) throw new VmnError("Le routeur virtuel utilise Docker : activez Docker dans Unraid.");
+  $cfg = vmn_cfg_load();
+  $label = mb_substr(trim((string)($in['label'] ?? '')), 0, 40) ?: 'Routeur';
+  $i = 1;
+  while (isset($cfg['routers']["r$i"])) $i++;
+  $id = "r$i";
+  $cfg['routers'][$id] = ['label' => $label, 'nat' => vmn_bool($in['nat'] ?? true), 'forward' => vmn_bool($in['forward'] ?? true), 'links' => []];
+  vmn_ensure_router_image();
+  vmn_write_router_files($id, $cfg);
+  vmn_router_run($id);
+  vmn_cfg_save($cfg);
+  vmn_log("routeur créé: $id ($label)");
+  return ['id' => $id];
+}
+
+function vmn_update_router(array $in): array {
+  $cfg = vmn_cfg_load();
+  $id = vmn_valid_router_id((string)($in['id'] ?? ''));
+  if (!isset($cfg['routers'][$id])) throw new VmnError("Routeur introuvable.");
+  $rt = &$cfg['routers'][$id];
+  if (isset($in['label'])) $rt['label'] = mb_substr(trim((string)$in['label']), 0, 40) ?: $rt['label'];
+  if (isset($in['nat'])) $rt['nat'] = vmn_bool($in['nat']);
+  if (isset($in['forward'])) $rt['forward'] = vmn_bool($in['forward']);
+  unset($rt);
+  vmn_cfg_save($cfg);
+  vmn_write_router_files($id, $cfg);
+  return ['id' => $id];
+}
+
+function vmn_delete_router(string $id): array {
+  $cfg = vmn_cfg_load();
+  $id = vmn_valid_router_id($id);
+  if (!isset($cfg['routers'][$id])) throw new VmnError("Routeur introuvable.");
+  vmn_run(['docker', 'rm', '-f', VMN_ROUTER_PREFIX . $id]);
+  $nets = array_keys($cfg['routers'][$id]['links'] ?? []);
+  unset($cfg['routers'][$id], $cfg['layout']['rt:' . $id]);
+  vmn_cfg_save($cfg);
+  foreach ($nets as $net) vmn_regen_routers_for($net, $cfg);
+  @array_map('unlink', glob(vmn_router_dir($id) . '/*') ?: []);
+  @rmdir(vmn_router_dir($id));
+  return ['id' => $id];
+}
+
+function vmn_default_router_ip(array $n, array $cfg): string {
+  $c = vmn_cidr($n['subnet']);
+  $taken = array_flip(vmn_taken_ips($n, $cfg));
+  $dhcp = !empty($n['dhcp']['enabled']) ? [vmn_ip2int($n['dhcp']['start']), vmn_ip2int($n['dhcp']['end'])] : null;
+  $dock = $n['docker_range'] !== '' ? vmn_cidr($n['docker_range']) : null;
+  for ($i = $c['net'] + 1; $i < $c['bcast']; $i++) {
+    $ip = vmn_int2ip($i);
+    if (isset($taken[$ip])) continue;
+    if ($dhcp && $i >= $dhcp[0] && $i <= $dhcp[1]) continue;
+    if ($dock && $i >= $dock['net'] && $i <= $dock['bcast']) continue;
+    return $ip;
+  }
+  throw new VmnError("Aucune adresse libre pour le routeur dans {$n['subnet']}.");
+}
+
+function vmn_link_router(string $id, string $target, string $ip = ''): array {
+  $cfg = vmn_cfg_load();
+  $id = vmn_valid_router_id($id);
+  if (!isset($cfg['routers'][$id])) throw new VmnError("Routeur introuvable.");
+  if (!str_starts_with($target, 'net:')) throw new VmnError("Un routeur se relie à un réseau virtuel (pas à br0 ni à un VLAN).");
+  $t = vmn_resolve_target($target, $cfg);
+  $n = $t['net'];
+  if (isset($cfg['routers'][$id]['links'][$n['name']])) throw new VmnError("Ce routeur est déjà relié à {$n['name']}.");
+  $dn = vmn_ensure_docker_network($n);
+  if ($ip === '') $ip = vmn_default_router_ip($n, $cfg);
+  else {
+    if (!vmn_host_in_cidr($ip, vmn_cidr($n['subnet']))) throw new VmnError("$ip n'est pas dans {$n['subnet']}.");
+    if (in_array($ip, vmn_taken_ips($n, $cfg), true)) throw new VmnError("$ip est déjà utilisée.");
+  }
+  vmn_router_run($id);
+  vmn_must(['docker', 'network', 'connect', '--ip', $ip, $dn, VMN_ROUTER_PREFIX . $id], "Connexion du routeur");
+  $cfg['routers'][$id]['links'][$n['name']] = $ip;
+  vmn_cfg_save($cfg);
+  vmn_regen_routers_for($n['name'], $cfg);
+  return ['id' => $id, 'net' => $n['name'], 'ip' => $ip,
+          'provides_services' => ($n['mode'] === 'l2' && vmn_services_router($cfg, $n['name']) === $id)];
+}
+
+function vmn_unlink_router(string $id, string $target): array {
+  $cfg = vmn_cfg_load();
+  $id = vmn_valid_router_id($id);
+  $net = str_starts_with($target, 'net:') ? substr($target, 4) : '';
+  if (!isset($cfg['routers'][$id]['links'][$net])) throw new VmnError("Ce routeur n'est pas relié à ce réseau.");
+  vmn_run(['docker', 'network', 'disconnect', '-f', VMN_DOCKER_PREFIX . $net, VMN_ROUTER_PREFIX . $id]);
+  unset($cfg['routers'][$id]['links'][$net]);
+  vmn_cfg_save($cfg);
+  vmn_write_router_files($id, $cfg);
+  vmn_regen_routers_for($net, $cfg);
+  return ['id' => $id, 'net' => $net];
+}
+
+/* ------------------------------------------------------------------ */
+/* Disposition graphique                                               */
+/* ------------------------------------------------------------------ */
+
+function vmn_save_layout(array $layout): array {
+  $cfg = vmn_cfg_load();
+  $clean = [];
+  foreach ($layout as $k => $pos) {
+    if (!is_string($k) || strlen($k) > 160 || !preg_match('/^(net|br|vm|ct|rt|uplink)(:|$)/', $k)) continue;
+    if (!is_array($pos) || !is_numeric($pos['x'] ?? null) || !is_numeric($pos['y'] ?? null)) continue;
+    $clean[$k] = ['x' => round((float)$pos['x'], 1), 'y' => round((float)$pos['y'], 1)];
+  }
+  $cfg['layout'] = $clean;
+  vmn_cfg_save($cfg);
+  return ['saved' => count($clean)];
+}
+
+/* ------------------------------------------------------------------ */
+/* État complet pour l'interface                                        */
+/* ------------------------------------------------------------------ */
+
+function vmn_state(): array {
+  $cfg = vmn_cfg_load();
+  $libvirt = vmn_libvirt_ok();
+  $docker = vmn_docker_ok();
+  $nets = $libvirt ? vmn_networks($cfg) : [];
+  $leasesByMac = [];
+  $reservedByMac = [];
+  foreach ($nets as $name => &$n) {
+    foreach ($n['dhcp']['hosts'] as $h) if ($h['ip'] !== '') $reservedByMac[$h['mac']] = $h['ip'];
+    $n['leases'] = vmn_leases($n, $cfg);
+    foreach ($n['leases'] as $l) $leasesByMac[$l['mac']] = $l['ip'];
+    if ($docker && vmn_docker_net_exists(VMN_DOCKER_PREFIX . $name)) $n['docker_network'] = VMN_DOCKER_PREFIX . $name;
+  }
+  unset($n);
+  $bridgesOfNets = array_values(array_filter(array_map(fn($n) => $n['bridge'], $nets)));
+  $hostBridges = vmn_host_bridges($bridgesOfNets);
+  $bridgeToTarget = [];
+  foreach ($nets as $n) $bridgeToTarget[$n['bridge']] = 'net:' . $n['name'];
+  foreach ($hostBridges as $b) $bridgeToTarget[$b['name']] = 'br:' . $b['name'];
+
+  $vms = [];
+  foreach (vmn_vm_names() as $vm) {
+    $state = vmn_domstate($vm);
+    $ifs = vmn_domiflist($vm);
+    $ips = [];
+    if ($state === 'running') $ips = vmn_domifaddr($vm, 'lease') + vmn_domifaddr($vm, 'arp');
+    $list = [];
+    foreach ($ifs as $if) {
+      $src = $if['source'];
+      $target = $bridgeToTarget[$src] ?? (isset($nets[$src]) ? 'net:' . $src : '');
+      $list[] = ['mac' => $if['mac'], 'type' => $if['type'], 'source' => $src, 'model' => $if['model'],
+                 'tap' => $if['iface'], 'target' => $target,
+                 'ip' => $ips[$if['mac']] ?? ($leasesByMac[$if['mac']] ?? ($reservedByMac[$if['mac']] ?? '')),
+                 'reserved' => $reservedByMac[$if['mac']] ?? ''];
+    }
+    $vms[] = ['id' => 'vm:' . $vm, 'name' => $vm, 'state' => $state, 'ifaces' => $list];
+  }
+
+  $containers = [];
+  $routers = [];
+  $cts = $docker ? vmn_containers() : [];
+  foreach ($cts as $name => $c) {
+    if ($c['router'] !== '') continue;
+    $links = [];
+    foreach ($cfg['docker_links'] as $target => $members) {
+      if (array_key_exists($name, $members)) {
+        $dn = str_starts_with($target, 'br:') ? substr($target, 3) : VMN_DOCKER_PREFIX . substr($target, 4);
+        $links[] = ['target' => $target, 'ip' => $c['networks'][$dn]['ip'] ?? $members[$name],
+                    'connected' => isset($c['networks'][$dn])];
+      }
+    }
+    $containers[] = ['id' => 'ct:' . $name, 'name' => $name, 'state' => $c['state'], 'image' => $c['image'],
+                     'docker_networks' => array_keys($c['networks']), 'links' => $links];
+  }
+  foreach ($cfg['routers'] as $id => $rt) {
+    $c = $cts[VMN_ROUTER_PREFIX . $id] ?? null;
+    $links = [];
+    foreach ($rt['links'] ?? [] as $net => $ip) {
+      $links[] = ['target' => 'net:' . $net, 'ip' => $ip,
+                  'connected' => $c ? isset($c['networks'][VMN_DOCKER_PREFIX . $net]) : false,
+                  'services' => vmn_services_router($cfg, $net) === (string)$id && (($nets[$net]['mode'] ?? '') === 'l2')];
+    }
+    $routers[] = ['id' => 'rt:' . $id, 'rid' => (string)$id, 'label' => $rt['label'] ?? $id,
+                  'nat' => !empty($rt['nat']), 'forward' => !empty($rt['forward']),
+                  'state' => $c['state'] ?? 'absent', 'links' => $links];
+  }
+  $route = vmn_default_route();
+  $addrs = vmn_host_addrs();
+  $uplinkIp = $route['dev'] !== '' ? (($addrs[$route['dev']][0]['ip'] ?? '') . (isset($addrs[$route['dev']][0]) ? '/' . $addrs[$route['dev']][0]['prefix'] : '')) : '';
+  return [
+    'services' => ['libvirt' => $libvirt, 'docker' => $docker],
+    'uplink' => ['id' => 'uplink', 'dev' => $route['dev'], 'gw' => $route['gw'], 'ip' => $uplinkIp,
+                 'wifi' => $route['dev'] !== '' && is_dir(VMN_SYS_NET . '/' . $route['dev'] . '/wireless')],
+    'networks' => array_values($nets),
+    'bridges' => array_map(fn($b) => $b + ['id' => 'br:' . $b['name'], 'uplink' => $b['name'] === $route['dev']], $hostBridges),
+    'vms' => $vms,
+    'containers' => $containers,
+    'routers' => $routers,
+    'layout' => (object)$cfg['layout'],
+  ];
+}
+
+/* ------------------------------------------------------------------ */
+/* Réapplication (au démarrage du serveur ou à la demande)             */
+/* ------------------------------------------------------------------ */
+
+function vmn_reapply(): array {
+  $report = [];
+  $cfg = vmn_cfg_load();
+  if (vmn_libvirt_ok()) {
+    foreach (vmn_networks($cfg) as $n) {
+      if ($n['autostart'] && !$n['active']) {
+        vmn_run(['virsh', 'net-start', $n['name']], $rc);
+        $report[] = "réseau {$n['name']} : " . ($rc === 0 ? 'démarré' : 'échec du démarrage');
+      }
+    }
+  }
+  if (!vmn_docker_ok()) return $report;
+  $nets = vmn_networks($cfg);
+  $auto = vmn_docker_autostart_list();
+  $cts = vmn_containers();
+  // Routeurs
+  foreach ($cfg['routers'] as $id => $rt) {
+    vmn_write_router_files((string)$id, $cfg);
+    try { vmn_ensure_router_image(); vmn_router_run((string)$id); } catch (VmnError $e) { $report[] = "routeur $id : " . $e->getMessage(); continue; }
+    foreach ($rt['links'] ?? [] as $net => $ip) {
+      if (!isset($nets[$net])) continue;
+      try {
+        $dn = vmn_ensure_docker_network($nets[$net]);
+        $c = vmn_containers()[VMN_ROUTER_PREFIX . $id] ?? null;
+        if (!$c || !isset($c['networks'][$dn])) vmn_run(['docker', 'network', 'connect', '--ip', $ip, $dn, VMN_ROUTER_PREFIX . $id]);
+      } catch (VmnError $e) { $report[] = "routeur $id / $net : " . $e->getMessage(); }
+    }
+  }
+  // Conteneurs reliés
+  foreach ($cfg['docker_links'] as $target => $members) {
+    foreach ($members as $ct => $ip) {
+      if (!isset($cts[$ct])) { $report[] = "conteneur $ct absent"; continue; }
+      try {
+        if (str_starts_with($target, 'net:')) {
+          $net = substr($target, 4);
+          if (!isset($nets[$net])) continue;
+          $dn = vmn_ensure_docker_network($nets[$net]);
+        } else {
+          $dn = substr($target, 3);
+          if (!vmn_docker_net_exists($dn)) continue;
+        }
+        $fresh = vmn_containers()[$ct] ?? $cts[$ct];
+        if (!isset($fresh['networks'][$dn])) {
+          vmn_run(array_merge(['docker', 'network', 'connect'], $ip !== '' ? ['--ip', $ip] : [], [$dn, $ct]));
+          $report[] = "conteneur $ct rebranché sur $dn";
+        }
+        if ($fresh['state'] !== 'running' && in_array($ct, $auto, true)) {
+          vmn_run(['docker', 'start', $ct]);
+          $report[] = "conteneur $ct démarré";
+        }
+      } catch (VmnError $e) { $report[] = "conteneur $ct : " . $e->getMessage(); }
+    }
+  }
+  return $report;
+}
+]]></INLINE>
+</FILE>
+<FILE Name="&plugdir;/include/api.php">
+<INLINE><![CDATA[<?php
+/*
+ * vmnetworks - point d'entrée JSON appelé par l'interface.
+ * Toutes les requêtes sont en POST avec le jeton CSRF d'Unraid.
+ */
+require_once __DIR__ . '/lib.php';
+
+header('Content-Type: application/json; charset=utf-8');
+header('Cache-Control: no-store');
+
+function vmn_reply(array $payload): void {
+  echo json_encode($payload, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+  exit;
+}
+
+if (($_SERVER['REQUEST_METHOD'] ?? 'POST') !== 'POST') vmn_reply(['ok' => false, 'error' => 'POST attendu.']);
+
+// Vérification du jeton CSRF (en plus de celle d'Unraid).
+if (!getenv('VMNET_NO_CSRF')) {
+  $var = @parse_ini_file('/var/local/emhttp/var.ini') ?: [];
+  $token = (string)($var['csrf_token'] ?? '');
+  if ($token === '' || !hash_equals($token, (string)($_POST['csrf_token'] ?? ''))) {
+    vmn_reply(['ok' => false, 'error' => 'Jeton de sécurité invalide : rechargez la page.']);
+  }
+}
+
+$action = (string)($_POST['action'] ?? '');
+$data = json_decode((string)($_POST['data'] ?? '{}'), true);
+if (!is_array($data)) $data = [];
+$s = fn(string $k, string $def = '') => trim((string)($data[$k] ?? $def));
+
+$readOnly = ['state'];
+$lock = in_array($action, $readOnly, true) ? null : vmn_lock();
+
+try {
+  switch ($action) {
+    case 'state':            $res = vmn_state(); break;
+    case 'create_network':   $res = vmn_create_network($data); break;
+    case 'update_network':   $res = vmn_update_network($data); break;
+    case 'delete_network':   $res = vmn_delete_network($s('name')); break;
+    case 'network_op':       $res = vmn_set_network_state($s('name'), $s('op')); break;
+    case 'add_dhcp_host':    $res = vmn_add_dhcp_host($s('net'), $s('mac'), $s('ip'), $s('hostname')); break;
+    case 'del_dhcp_host':    $res = vmn_del_dhcp_host($s('net'), $s('mac')); break;
+    case 'add_dns_host':     $res = vmn_add_dns_host($s('net'), $s('ip'), $s('hostname')); break;
+    case 'del_dns_host':     $res = vmn_del_dns_host($s('net'), $s('ip'), $s('hostname')); break;
+    case 'link_vm':          $res = vmn_link_vm((string)($data['vm'] ?? ''), $s('target'), $s('reserve_ip'), $s('model', 'virtio')); break;
+    case 'unlink_vm':        $res = vmn_unlink_vm((string)($data['vm'] ?? ''), $s('mac')); break;
+    case 'link_container':   $res = vmn_link_container($s('container'), $s('target'), $s('ip')); break;
+    case 'unlink_container': $res = vmn_unlink_container($s('container'), $s('target')); break;
+    case 'create_router':    $res = vmn_create_router($data); break;
+    case 'update_router':    $res = vmn_update_router($data); break;
+    case 'delete_router':    $res = vmn_delete_router($s('id')); break;
+    case 'link_router':      $res = vmn_link_router($s('id'), $s('target'), $s('ip')); break;
+    case 'unlink_router':    $res = vmn_unlink_router($s('id'), $s('target')); break;
+    case 'save_layout':      $res = vmn_save_layout((array)($data['layout'] ?? [])); break;
+    case 'reapply':          $res = ['report' => vmn_reapply()]; break;
+    default:                 throw new VmnError("Action inconnue : $action");
+  }
+  vmn_reply(['ok' => true, 'result' => $res]);
+} catch (VmnError $e) {
+  vmn_reply(['ok' => false, 'error' => $e->getMessage()]);
+} catch (Throwable $e) {
+  vmn_log('erreur interne: ' . $e->getMessage() . ' @' . $e->getFile() . ':' . $e->getLine());
+  vmn_reply(['ok' => false, 'error' => 'Erreur interne : ' . $e->getMessage()]);
+}
+]]></INLINE>
+</FILE>
+<FILE Name="&plugdir;/include/page.php">
+<INLINE><![CDATA[<?php
+/*
+ * vmnetworks - gabarit commun aux onglets.
+ * Unraid affiche tous les onglets dans la même page : les ressources ne sont chargées qu'une fois.
+ */
+$vmnet_page = $vmnet_page ?? 'topology';
+$vmnet_base = '/plugins/vmnetworks/assets';
+$vmnet_dir = '/usr/local/emhttp/plugins/vmnetworks/assets';
+if (empty($GLOBALS['vmnet_assets_loaded'])) {
+  $GLOBALS['vmnet_assets_loaded'] = true;
+  $vmnet_csrf = $GLOBALS['var']['csrf_token'] ?? '';
+  if ($vmnet_csrf === '') {
+    $vmnet_ini = @parse_ini_file('/var/local/emhttp/var.ini') ?: [];
+    $vmnet_csrf = $vmnet_ini['csrf_token'] ?? '';
+  }
+  $vmnet_v = function ($f) use ($vmnet_dir) { return @filemtime("$vmnet_dir/$f") ?: '1'; };
+  echo '<link rel="stylesheet" href="' . $vmnet_base . '/vmnet.css?v=' . $vmnet_v('vmnet.css') . '">' . "\n";
+  echo '<script>window.VMNET_BOOT = ' . json_encode(['csrf' => $vmnet_csrf, 'api' => '/plugins/vmnetworks/include/api.php']) . ';</script>' . "\n";
+  foreach (['vmnet.js', 'topology.js', 'manage.js'] as $vmnet_js) {
+    echo '<script src="' . $vmnet_base . '/' . $vmnet_js . '?v=' . $vmnet_v($vmnet_js) . '"></script>' . "\n";
+  }
+}
+echo '<div class="vmnet" id="vmnet-' . htmlspecialchars($vmnet_page) . '"></div>' . "\n";
+]]></INLINE>
+</FILE>
+<FILE Name="&plugdir;/scripts/apply.php">
+<INLINE><![CDATA[<?php
+/*
+ * vmnetworks - réapplique la configuration au démarrage du serveur :
+ * démarre les réseaux, recrée les réseaux Docker, relance les routeurs
+ * et rebranche les conteneurs reliés aux réseaux des VM.
+ */
+require_once dirname(__DIR__) . '/include/lib.php';
+
+$wait = (int)($argv[1] ?? 0);
+if ($wait > 0) sleep($wait);
+
+$lock = vmn_lock();
+try {
+  $report = vmn_reapply();
+  foreach ($report as $line) vmn_log($line);
+  if (PHP_SAPI === 'cli') echo implode("\n", $report), $report ? "\n" : '';
+} catch (Throwable $e) {
+  vmn_log('réapplication: ' . $e->getMessage());
+  if (PHP_SAPI === 'cli') fwrite(STDERR, $e->getMessage() . "\n");
+  exit(1);
+}
+]]></INLINE>
+</FILE>
+<FILE Name="&plugdir;/event/started">
+<INLINE><![CDATA[#!/bin/bash
+# vmnetworks : appelé par Unraid quand l'array et les services ont démarré.
+# On attend un peu que Docker et libvirt soient prêts, puis on réapplique en arrière-plan.
+nohup php /usr/local/emhttp/plugins/vmnetworks/scripts/apply.php 20 >/dev/null 2>&1 &
+exit 0
+]]></INLINE>
+</FILE>
+<FILE Name="&plugdir;/assets/vmnet.css">
+<INLINE><![CDATA[/* vmnetworks - styles (s'adaptent aux thèmes clairs et sombres d'Unraid) */
+.vmnet {
+  --vn-fg: #1f2328;
+  --vn-muted: #6b7280;
+  --vn-card: #ffffff;
+  --vn-soft: rgba(127, 127, 127, 0.08);
+  --vn-border: rgba(127, 127, 127, 0.28);
+  --vn-accent: #e5533d;
+  --vn-ok: #2fa84f;
+  --vn-down: #9aa0a6;
+  --vn-warn: #e39b1b;
+  --vn-danger: #d63b3b;
+  --vn-nat: #2f7ee6;
+  --vn-isolated: #7a7f87;
+  --vn-route: #23a45a;
+  --vn-l2: #8a5cd6;
+  --vn-br: #d9822b;
+  --vn-ct: #12a3a3;
+  --vn-rt: #e0592a;
+  color: var(--vn-fg);
+  font-size: 13px;
+  line-height: 1.45;
+}
+.vmnet.vmnet-dark {
+  --vn-fg: #e6e6e6;
+  --vn-muted: #9aa3ad;
+  --vn-card: #22262b;
+  --vn-soft: rgba(255, 255, 255, 0.05);
+  --vn-border: rgba(255, 255, 255, 0.16);
+}
+.vmnet.vmnet-busy { cursor: progress; }
+.vmnet * { box-sizing: border-box; }
+
+/* Barre d'outils */
+.vmnet-toolbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 6px 0 12px; }
+.vmnet-grow { flex: 1; }
+.vmnet-svc { display: flex; gap: 6px; flex-wrap: wrap; }
+.vmnet-check { display: inline-flex; align-items: center; gap: 4px; margin-left: 8px; cursor: pointer; }
+
+/* Boutons */
+.vmnet .vmnet-btn, .vmnet-overlay .vmnet-btn {
+  appearance: none; border: 1px solid var(--vn-border); background: var(--vn-card); color: var(--vn-fg);
+  padding: 6px 12px; border-radius: 6px; font-size: 13px; cursor: pointer; margin: 0; min-width: 0;
+  text-transform: none; letter-spacing: normal; font-weight: 500; line-height: 1.3; box-shadow: none;
+}
+.vmnet .vmnet-btn:hover, .vmnet-overlay .vmnet-btn:hover { border-color: var(--vn-accent); }
+.vmnet .vmnet-btn.vmnet-primary, .vmnet-overlay .vmnet-btn.vmnet-primary { background: var(--vn-accent); border-color: var(--vn-accent); color: #fff; }
+.vmnet .vmnet-btn.vmnet-danger, .vmnet-overlay .vmnet-btn.vmnet-danger { background: var(--vn-danger); border-color: var(--vn-danger); color: #fff; }
+.vmnet .vmnet-btn.vmnet-sm { padding: 3px 9px; font-size: 12px; }
+.vmnet .vmnet-danger-text, .vmnet-overlay .vmnet-danger-text { color: var(--vn-danger) !important; }
+.vmnet .vmnet-link-btn, .vmnet-overlay .vmnet-link-btn {
+  background: none; border: none; color: var(--vn-accent); cursor: pointer; padding: 0 4px; font-size: 12px; margin: 0; min-width: 0;
+}
+.vmnet select.vmnet-select-sm { padding: 3px 6px; font-size: 12px; min-width: 120px; margin: 0 4px 0 0; width: auto; }
+
+/* Badges */
+.vmnet-badge { display: inline-block; padding: 1px 8px; border-radius: 10px; font-size: 11px; margin-left: 4px; border: 1px solid var(--vn-border); white-space: nowrap; }
+.vmnet-badge.vmnet-on { background: rgba(47, 168, 79, 0.14); border-color: rgba(47, 168, 79, 0.4); color: var(--vn-ok); }
+.vmnet-badge.vmnet-off { background: var(--vn-soft); color: var(--vn-muted); }
+.vmnet-badge.vmnet-warn { background: rgba(227, 155, 27, 0.14); border-color: rgba(227, 155, 27, 0.45); color: var(--vn-warn); }
+.vmnet-badge.vmnet-info { background: rgba(47, 126, 230, 0.12); border-color: rgba(47, 126, 230, 0.35); color: var(--vn-nat); }
+.vmnet-mode { display: inline-block; padding: 1px 8px; border-radius: 4px; font-size: 11px; color: #fff; background: var(--vn-isolated); }
+.vmnet-mode-nat { background: var(--vn-nat); }
+.vmnet-mode-route { background: var(--vn-route); }
+.vmnet-mode-l2 { background: var(--vn-l2); }
+.vmnet-mode-bridge, .vmnet-mode-other { background: var(--vn-br); }
+
+/* Tableaux */
+.vmnet .vmnet-table, .vmnet-overlay .vmnet-table { width: 100%; border-collapse: collapse; margin: 4px 0 10px; background: transparent; }
+.vmnet .vmnet-table th, .vmnet-overlay .vmnet-table th { text-align: left; font-weight: 600; font-size: 12px; color: var(--vn-muted); padding: 6px 8px; border-bottom: 1px solid var(--vn-border); background: transparent; }
+.vmnet .vmnet-table td, .vmnet-overlay .vmnet-table td { padding: 6px 8px; border-bottom: 1px solid var(--vn-border); vertical-align: middle; }
+.vmnet .vmnet-table.vmnet-compact td { padding: 3px 4px; font-size: 12px; }
+.vmnet .vmnet-clickable { cursor: pointer; }
+.vmnet .vmnet-clickable:hover td, .vmnet .vmnet-open td { background: var(--vn-soft); }
+.vmnet .vmnet-detail-row > td { background: var(--vn-soft); padding: 10px 14px 14px 28px; }
+.vmnet .vmnet-sub { margin-top: 8px; }
+.vmnet-caret { display: inline-block; width: 12px; color: var(--vn-muted); }
+.vmnet-right { text-align: right; }
+.vmnet-nowrap { white-space: nowrap; }
+.vmnet-mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
+.vmnet-pre { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11.5px; background: var(--vn-soft); border: 1px solid var(--vn-border); border-radius: 6px; padding: 8px 10px; margin: 6px 0; white-space: pre-wrap; word-break: break-all; user-select: all; }
+.vmnet-muted { color: var(--vn-muted); }
+.vmnet-small { font-size: 12px; }
+.vmnet-h3 { font-size: 15px; margin: 18px 0 6px; font-weight: 600; }
+.vmnet-h4 { font-size: 13px; margin: 12px 0 6px; font-weight: 600; }
+.vmnet-p { margin: 4px 0 10px; }
+.vmnet-iface { padding: 2px 0; }
+.vmnet-kv { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 4px 16px; margin-bottom: 8px; }
+.vmnet-k { color: var(--vn-muted); margin-right: 6px; }
+.vmnet-actions { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0; align-items: center; }
+.vmnet-empty { padding: 30px; text-align: center; border: 1px dashed var(--vn-border); border-radius: 10px; }
+.vmnet-warn-box { background: rgba(227, 155, 27, 0.12); border: 1px solid rgba(227, 155, 27, 0.45); border-radius: 6px; padding: 8px 10px; margin: 8px 0; font-size: 12px; }
+
+/* Topologie */
+.vn-layout { display: flex; gap: 12px; align-items: flex-start; }
+.vn-canvas { flex: 1; min-width: 0; border: 1px solid var(--vn-border); border-radius: 10px; overflow: hidden; background: var(--vn-soft); }
+.vn-panel { width: 300px; flex: none; border: 1px solid var(--vn-border); border-radius: 10px; padding: 4px 14px 12px; background: var(--vn-card); max-height: 82vh; overflow: auto; }
+@media (max-width: 1100px) { .vn-layout { flex-direction: column; } .vn-panel { width: 100%; max-height: none; } }
+.vn-svg { display: block; touch-action: none; user-select: none; -webkit-user-select: none; }
+.vn-gridline { fill: none; stroke: var(--vn-border); stroke-width: 0.5; opacity: 0.45; }
+.vn-node { cursor: grab; }
+.vn-node .vn-box { fill: var(--vn-card); stroke: var(--vn-border); stroke-width: 1.2; filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.12)); }
+.vn-node .vn-title { font-size: 13px; font-weight: 600; fill: var(--vn-fg); }
+.vn-node .vn-sub { font-size: 11px; fill: var(--vn-muted); }
+.vn-icon { fill: none; stroke: var(--vn-muted); stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+.vn-icon circle { fill: none; }
+.vn-net .vn-box { stroke-width: 2; }
+.vn-net .vn-bar { fill: var(--vn-isolated); }
+.vn-mode-nat .vn-box { stroke: var(--vn-nat); } .vn-mode-nat .vn-bar { fill: var(--vn-nat); } .vn-mode-nat .vn-icon { stroke: var(--vn-nat); }
+.vn-mode-isolated .vn-box { stroke: var(--vn-isolated); } .vn-mode-isolated .vn-icon { stroke: var(--vn-isolated); }
+.vn-mode-route .vn-box { stroke: var(--vn-route); } .vn-mode-route .vn-bar { fill: var(--vn-route); } .vn-mode-route .vn-icon { stroke: var(--vn-route); }
+.vn-mode-l2 .vn-box { stroke: var(--vn-l2); } .vn-mode-l2 .vn-bar { fill: var(--vn-l2); } .vn-mode-l2 .vn-icon { stroke: var(--vn-l2); }
+.vn-mode-bridge .vn-box, .vn-mode-other .vn-box { stroke: var(--vn-br); }
+.vn-br .vn-box { stroke: var(--vn-br); stroke-dasharray: 5 3; stroke-width: 1.6; } .vn-br .vn-icon { stroke: var(--vn-br); }
+.vn-uplink .vn-box { stroke: var(--vn-muted); stroke-width: 1.6; }
+.vn-ct .vn-icon { stroke: var(--vn-ct); }
+.vn-rt .vn-box { stroke: var(--vn-rt); stroke-width: 1.6; } .vn-rt .vn-icon { stroke: var(--vn-rt); }
+.vn-dot.vn-ok { fill: var(--vn-ok); } .vn-dot.vn-down { fill: var(--vn-down); } .vn-dot.vn-warn { fill: var(--vn-warn); }
+.vn-port { cursor: crosshair; }
+.vn-port circle { fill: var(--vn-accent); stroke: var(--vn-card); stroke-width: 2; }
+.vn-port path { stroke: #fff; stroke-width: 2; stroke-linecap: round; }
+.vn-port:hover circle { r: 11; }
+.vn-node.vn-selected .vn-box { stroke: var(--vn-accent); stroke-width: 2.6; }
+.vn-linking .vn-node { opacity: 0.45; }
+.vn-linking .vn-node.vn-target { opacity: 1; }
+.vn-node.vn-target .vn-box { stroke-dasharray: 6 3; }
+.vn-node.vn-hover .vn-box { stroke: var(--vn-accent); stroke-width: 3; stroke-dasharray: none; }
+.vn-edge { cursor: pointer; }
+.vn-edge .vn-hit { fill: none; stroke: transparent; stroke-width: 14; }
+.vn-edge .vn-line { fill: none; stroke: var(--vn-muted); stroke-width: 2; }
+.vn-edge-ct .vn-line { stroke: var(--vn-ct); stroke-dasharray: 7 4; }
+.vn-edge-rt .vn-line { stroke: var(--vn-rt); stroke-width: 2.6; }
+.vn-edge-uplink .vn-line { stroke-dasharray: 2 5; stroke-linecap: round; }
+.vn-edge.vn-off .vn-line { opacity: 0.45; }
+.vn-edge.vn-broken .vn-line { stroke: var(--vn-danger); stroke-dasharray: 3 4; }
+.vn-edge.vn-related .vn-line { stroke-width: 3; opacity: 1; }
+.vn-edge.vn-selected .vn-line { stroke: var(--vn-accent); stroke-width: 3.5; opacity: 1; }
+.vn-lbl-bg { fill: var(--vn-card); stroke: var(--vn-border); }
+.vn-lbl { font-size: 10.5px; fill: var(--vn-fg); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; pointer-events: none; }
+.vn-temp { fill: none; stroke: var(--vn-accent); stroke-width: 2.5; stroke-dasharray: 6 4; pointer-events: none; }
+.vmnet-pkv { display: flex; justify-content: space-between; gap: 10px; padding: 3px 0; border-bottom: 1px dashed var(--vn-border); font-size: 12px; }
+.vmnet-pkv span { color: var(--vn-muted); }
+.vmnet-pkv strong { font-weight: 500; text-align: right; word-break: break-all; }
+.vmnet-card { border: 1px solid var(--vn-border); border-radius: 8px; padding: 6px 10px; margin: 8px 0; }
+.vmnet-pick { margin: 10px 0; }
+.vmnet-pick select { width: 100%; }
+.vmnet-help { padding-left: 18px; margin: 4px 0 8px; }
+.vmnet-help li { margin: 4px 0; }
+.vmnet-plus { display: inline-block; width: 16px; height: 16px; line-height: 15px; text-align: center; border-radius: 50%; background: var(--vn-accent); color: #fff; font-weight: 700; font-size: 12px; }
+.vmnet-legend { display: grid; grid-template-columns: 1fr 1fr; gap: 4px 10px; font-size: 12px; }
+.vmnet-chip { display: inline-block; width: 12px; height: 12px; border-radius: 3px; margin-right: 6px; vertical-align: -1px; border: 2px solid; }
+.vn-chip-nat { border-color: var(--vn-nat); } .vn-chip-isolated { border-color: var(--vn-isolated); }
+.vn-chip-route { border-color: var(--vn-route); } .vn-chip-l2 { border-color: var(--vn-l2); }
+.vn-chip-br { border-color: var(--vn-br); border-style: dashed; }
+.vmnet-line-sample { display: inline-block; width: 22px; margin-right: 6px; vertical-align: 3px; border-top: 2px dashed var(--vn-ct); }
+.vmnet-line-sample.vn-ls-rt { border-top: 3px solid var(--vn-rt); }
+
+/* Fenêtres modales */
+.vmnet-overlay { position: fixed; inset: 0; background: rgba(0, 0, 0, 0.45); z-index: 10000; display: flex; align-items: flex-start; justify-content: center; padding: 6vh 12px; overflow: auto; }
+.vmnet-modal { background: var(--vn-card); color: var(--vn-fg); width: 520px; max-width: 100%; border-radius: 12px; box-shadow: 0 20px 60px rgba(0, 0, 0, 0.35); border: 1px solid var(--vn-border); }
+.vmnet-modal-wide { width: 720px; }
+.vmnet-modal-head { display: flex; justify-content: space-between; align-items: center; padding: 12px 16px; border-bottom: 1px solid var(--vn-border); font-weight: 600; font-size: 14px; }
+.vmnet-modal-body { padding: 12px 16px; max-height: 65vh; overflow: auto; }
+.vmnet-modal-foot { display: flex; justify-content: flex-end; gap: 8px; padding: 10px 16px; border-top: 1px solid var(--vn-border); }
+.vmnet-overlay .vmnet-x { background: none; border: none; font-size: 22px; line-height: 1; cursor: pointer; color: var(--vn-muted); padding: 0 4px; margin: 0; min-width: 0; }
+.vmnet-form .vmnet-row { display: grid; grid-template-columns: 200px 1fr; gap: 2px 12px; align-items: center; margin: 8px 0; }
+.vmnet-form .vmnet-row small { grid-column: 2; color: var(--vn-muted); font-size: 11px; }
+.vmnet-form .vmnet-row-check { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.vmnet-form .vmnet-row-check small { flex-basis: 100%; margin-left: 24px; }
+.vmnet-form .vmnet-row-info { display: block; font-size: 12px; color: var(--vn-muted); background: var(--vn-soft); padding: 8px 10px; border-radius: 6px; }
+.vmnet-form input[type=text], .vmnet-form select { width: 100%; padding: 6px 8px; border: 1px solid var(--vn-border); border-radius: 6px; background: transparent; color: var(--vn-fg); font-size: 13px; margin: 0; }
+.vmnet-form select option { color: #000; }
+.vmnet-form input[type=checkbox] { margin: 0; width: auto; }
+.vmnet-form-error { color: var(--vn-danger); font-size: 12px; min-height: 16px; margin-top: 6px; }
+@media (max-width: 640px) { .vmnet-form .vmnet-row { grid-template-columns: 1fr; } .vmnet-form .vmnet-row small { grid-column: 1; } }
+
+/* Notifications */
+.vmnet-toasts { position: fixed; right: 18px; bottom: 18px; z-index: 10001; display: flex; flex-direction: column; gap: 8px; max-width: 420px; }
+.vmnet-toast { background: #2b2f35; color: #fff; padding: 10px 14px; border-radius: 8px; box-shadow: 0 6px 24px rgba(0, 0, 0, 0.3); font-size: 13px; transition: opacity 0.5s, transform 0.5s; border-left: 4px solid #6b7280; }
+.vmnet-toast-ok { border-left-color: #2fa84f; }
+.vmnet-toast-error { border-left-color: #d63b3b; }
+.vmnet-toast.vmnet-hide { opacity: 0; transform: translateY(8px); }
+]]></INLINE>
+</FILE>
+<FILE Name="&plugdir;/assets/vmnet.js">
+<INLINE><![CDATA[/* vmnetworks - noyau partagé : API, état, notifications, fenêtres et formulaires */
+(function () {
+  'use strict';
+  const BOOT = window.VMNET_BOOT || {};
+  const API = BOOT.api || '/plugins/vmnetworks/include/api.php';
+
+  const VMNet = window.VMNet = { state: null, listeners: [], dlg: {}, act: {} };
+
+  /* ---------------- Utilitaires DOM ---------------- */
+
+  function h(tag, attrs, ...children) {
+    const e = document.createElement(tag);
+    if (attrs) {
+      for (const [k, v] of Object.entries(attrs)) {
+        if (v === null || v === undefined || v === false) continue;
+        if (k === 'class') e.className = v;
+        else if (k === 'text') e.textContent = v;
+        else if (k === 'style' && typeof v === 'object') Object.assign(e.style, v);
+        else if (k.startsWith('on') && typeof v === 'function') e.addEventListener(k.slice(2), v);
+        else if (k === 'dataset') Object.assign(e.dataset, v);
+        else if (v === true) e.setAttribute(k, '');
+        else e.setAttribute(k, v);
+      }
+    }
+    for (const c of children.flat()) {
+      if (c === null || c === undefined || c === false) continue;
+      e.appendChild(c instanceof Node ? c : document.createTextNode(String(c)));
+    }
+    return e;
+  }
+  VMNet.h = h;
+
+  VMNet.modeLabel = function (mode) {
+    return ({
+      isolated: 'Isolé', nat: 'NAT (Internet)', route: 'Routé', l2: 'Niveau 2', bridge: 'Pont', other: 'Avancé'
+    })[mode] || mode;
+  };
+  VMNet.modeHelp = {
+    isolated: 'Les VM se voient entre elles et voient Unraid. Pas d’accès Internet.',
+    nat: 'Les VM accèdent à Internet via Unraid. Le reste du réseau local ne les voit pas.',
+    route: 'Les VM sont joignables depuis le réseau local (ajoutez une route statique vers ce sous-réseau sur votre box).',
+    l2: 'Simple « câble virtuel » sans aucun service. À utiliser avec un routeur virtuel qui fournit DHCP/DNS.'
+  };
+
+  /* ---------------- IPv4 côté interface ---------------- */
+
+  function ip2n(ip) {
+    const p = String(ip).trim().split('.');
+    if (p.length !== 4 || p.some(x => !/^\d{1,3}$/.test(x) || +x > 255)) return null;
+    return ((+p[0] << 24) >>> 0) + (+p[1] << 16) + (+p[2] << 8) + (+p[3]);
+  }
+  function n2ip(n) { return [n >>> 24, (n >>> 16) & 255, (n >>> 8) & 255, n & 255].join('.'); }
+  function cidr(c) {
+    const m = String(c || '').trim().match(/^(\d+\.\d+\.\d+\.\d+)\/(\d+)$/);
+    if (!m) return null;
+    const ip = ip2n(m[1]); const p = +m[2];
+    if (ip === null || p > 32) return null;
+    const size = 2 ** (32 - p);
+    const net = ip - (ip % size);
+    return { net, size, bcast: net + size - 1, prefix: p, text: n2ip(net) + '/' + p };
+  }
+  VMNet.ip = { ip2n, n2ip, cidr };
+
+  Object.assign(VMNet, { ip2n, n2ip, cidr });
+
+  VMNet.suggestSubnet = function (st) {
+    const used = [];
+    (st.networks || []).forEach(n => { const c = cidr(n.subnet); if (c) used.push(c); });
+    (st.bridges || []).forEach(b => { const c = cidr(b.ip); if (c) used.push(c); });
+    if (st.uplink && st.uplink.ip) { const c = cidr(st.uplink.ip); if (c) used.push(c); }
+    const cands = [];
+    for (let i = 10; i <= 250; i += 10) cands.push(`10.10.${i}.0/24`);
+    for (let i = 1; i <= 50; i++) cands.push(`172.30.${i}.0/24`);
+    for (const s of cands) {
+      const c = cidr(s);
+      if (!used.some(u => c.net <= u.bcast && u.net <= c.bcast)) return s;
+    }
+    return '10.10.10.0/24';
+  };
+
+  /* ---------------- API et état ---------------- */
+
+  function csrf() { return BOOT.csrf || window.csrf_token || ''; }
+
+  VMNet.api = async function (action, data) {
+    const body = new URLSearchParams();
+    body.set('action', action);
+    body.set('csrf_token', csrf());
+    body.set('data', JSON.stringify(data || {}));
+    const r = await fetch(API, { method: 'POST', body, credentials: 'same-origin' });
+    const txt = await r.text();
+    let j;
+    try { j = JSON.parse(txt); } catch (e) { throw new Error('Réponse inattendue du serveur (' + r.status + ').'); }
+    if (!j.ok) throw new Error(j.error || 'Erreur inconnue.');
+    return j.result;
+  };
+
+  VMNet.on = fn => { VMNet.listeners.push(fn); if (VMNet.state) fn(VMNet.state); };
+
+  let refreshing = null;
+  VMNet.refresh = function () {
+    if (refreshing) return refreshing;
+    refreshing = (async () => {
+      try {
+        VMNet.state = await VMNet.api('state');
+        VMNet.listeners.forEach(f => { try { f(VMNet.state); } catch (e) { console.error(e); } });
+      } catch (e) {
+        VMNet.toast(e.message, 'error');
+      } finally {
+        refreshing = null;
+      }
+    })();
+    return refreshing;
+  };
+
+  /** Lance une action, affiche le résultat, rafraîchit. Renvoie le résultat ou null en cas d'erreur. */
+  VMNet.run = async function (action, data, okMsg) {
+    busy(true);
+    try {
+      const res = await VMNet.api(action, data);
+      if (okMsg) VMNet.toast(typeof okMsg === 'function' ? okMsg(res) : okMsg, 'ok');
+      await VMNet.refresh();
+      return res;
+    } catch (e) {
+      VMNet.toast(e.message, 'error');
+      return null;
+    } finally {
+      busy(false);
+    }
+  };
+
+  VMNet.find = function (id) {
+    const st = VMNet.state || {};
+    if (id === 'uplink') return { kind: 'uplink', obj: st.uplink };
+    const [kind] = id.split(':');
+    const lists = { net: st.networks, br: st.bridges, vm: st.vms, ct: st.containers, rt: st.routers };
+    const obj = (lists[kind] || []).find(o => o.id === id);
+    return obj ? { kind, obj } : null;
+  };
+
+  VMNet.targetLabel = function (target) {
+    const f = VMNet.find(target);
+    if (!f) return target.replace(/^(net|br):/, '');
+    if (f.kind === 'net') return f.obj.name;
+    if (f.kind === 'br') return f.obj.vlan !== null ? `${f.obj.name} (VLAN ${f.obj.vlan})` : f.obj.name;
+    return target;
+  };
+
+  /* ---------------- Notifications et activité ---------------- */
+
+  let toastBox = null;
+  VMNet.toast = function (msg, type) {
+    if (!toastBox) { toastBox = h('div', { class: 'vmnet-toasts' }); document.body.appendChild(toastBox); }
+    const t = h('div', { class: 'vmnet-toast vmnet-toast-' + (type || 'info') }, msg);
+    toastBox.appendChild(t);
+    setTimeout(() => t.classList.add('vmnet-hide'), type === 'error' ? 9000 : 4000);
+    setTimeout(() => t.remove(), type === 'error' ? 9600 : 4600);
+  };
+
+  let busyCount = 0;
+  function busy(on) {
+    busyCount += on ? 1 : -1;
+    document.querySelectorAll('.vmnet').forEach(el => el.classList.toggle('vmnet-busy', busyCount > 0));
+  }
+
+  /* ---------------- Fenêtre modale ---------------- */
+
+  VMNet.modal = function ({ title, body, actions, wide }) {
+    return new Promise(resolve => {
+      const close = v => { overlay.remove(); document.removeEventListener('keydown', onKey); resolve(v); };
+      const onKey = e => { if (e.key === 'Escape') close(null); };
+      const box = h('div', { class: 'vmnet-modal' + (wide ? ' vmnet-modal-wide' : ''), role: 'dialog', 'aria-modal': 'true' },
+        h('div', { class: 'vmnet-modal-head' }, h('span', { text: title }),
+          h('button', { class: 'vmnet-x', type: 'button', title: 'Fermer', onclick: () => close(null) }, '×')),
+        h('div', { class: 'vmnet-modal-body' }, body),
+        h('div', { class: 'vmnet-modal-foot' }, (actions || [{ label: 'Fermer', value: null }]).map(a =>
+          h('button', {
+            type: 'button', class: 'vmnet-btn' + (a.primary ? ' vmnet-primary' : '') + (a.danger ? ' vmnet-danger' : ''),
+            onclick: async () => {
+              if (a.handler) {
+                const r = await a.handler();
+                if (r === false) return;
+                close(r === undefined ? a.value : r);
+              } else close(a.value);
+            }
+          }, a.label)))
+      );
+      const overlay = h('div', { class: 'vmnet-overlay vmnet' + (isDark() ? ' vmnet-dark' : '') }, box);
+      overlay.addEventListener('mousedown', e => { if (e.target === overlay) close(null); });
+      document.addEventListener('keydown', onKey);
+      document.body.appendChild(overlay);
+      const first = box.querySelector('input:not([type=checkbox]):not([disabled]), select');
+      if (first) setTimeout(() => first.focus(), 30);
+    });
+  };
+
+  VMNet.confirm = function (title, text, danger) {
+    return VMNet.modal({
+      title, body: h('p', { class: 'vmnet-p' }, text),
+      actions: [{ label: 'Annuler', value: false }, { label: danger ? 'Supprimer' : 'Confirmer', value: true, primary: !danger, danger: !!danger }]
+    });
+  };
+
+  /**
+   * Formulaire générique. fields : [{name,label,type,value,options,placeholder,help,show(values),disabled}]
+   * Renvoie les valeurs saisies ou null si annulé. validate(values) peut renvoyer un message d'erreur.
+   */
+  VMNet.form = function ({ title, intro, fields, submit, validate, wide, send }) {
+    let sending = false;
+    const inputs = {};
+    const rows = {};
+    const err = h('div', { class: 'vmnet-form-error' });
+    const values = () => {
+      const v = {};
+      for (const [k, el] of Object.entries(inputs)) v[k] = el.type === 'checkbox' ? el.checked : el.value.trim();
+      return v;
+    };
+    const refreshVisibility = () => {
+      const v = values();
+      for (const f of fields) if (f.show) rows[f.name].style.display = f.show(v) ? '' : 'none';
+    };
+    const body = h('div', { class: 'vmnet-form' },
+      intro ? h('p', { class: 'vmnet-p' }, intro) : null,
+      fields.map(f => {
+        let input;
+        if (f.type === 'info') {
+          rows[f.name] = h('div', { class: 'vmnet-row vmnet-row-info' }, f.value);
+          return rows[f.name];
+        }
+        if (f.type === 'select') {
+          input = h('select', { name: f.name, disabled: f.disabled },
+            f.options.map(o => h('option', { value: o.value, selected: String(o.value) === String(f.value) }, o.label)));
+        } else if (f.type === 'checkbox') {
+          input = h('input', { type: 'checkbox', name: f.name, checked: !!f.value, disabled: f.disabled });
+        } else {
+          input = h('input', { type: 'text', name: f.name, value: f.value ?? '', placeholder: f.placeholder || '', disabled: f.disabled, autocomplete: 'off', spellcheck: 'false' });
+        }
+        inputs[f.name] = input;
+        input.addEventListener('change', refreshVisibility);
+        input.addEventListener('input', refreshVisibility);
+        const row = f.type === 'checkbox'
+          ? h('label', { class: 'vmnet-row vmnet-row-check' }, input, h('span', null, f.label), f.help ? h('small', null, f.help) : null)
+          : h('label', { class: 'vmnet-row' }, h('span', { class: 'vmnet-lbl' }, f.label), input, f.help ? h('small', null, f.help) : null);
+        rows[f.name] = row;
+        return row;
+      }),
+      err);
+    refreshVisibility();
+    body.addEventListener('keydown', e => {
+      if (e.key === 'Enter' && e.target.tagName === 'INPUT') {
+        e.preventDefault();
+        body.closest('.vmnet-modal').querySelector('.vmnet-primary')?.click();
+      }
+    });
+    return VMNet.modal({
+      title, body, wide,
+      actions: [
+        { label: 'Annuler', value: null },
+        {
+          label: submit || 'Enregistrer', primary: true, handler: async () => {
+            if (sending) return false;
+            const v = values();
+            const msg = validate ? validate(v) : '';
+            if (msg) { err.textContent = msg; return false; }
+            if (!send) return v;
+            // Envoi au serveur sans fermer : en cas d'erreur, le message s'affiche dans le formulaire.
+            const [action, data, okMsg] = send(v);
+            sending = true;
+            err.textContent = '';
+            busy(true);
+            try {
+              const res = await VMNet.api(action, data);
+              if (okMsg) VMNet.toast(typeof okMsg === 'function' ? okMsg(res) : okMsg, 'ok');
+              await VMNet.refresh();
+              return res || true;
+            } catch (e) {
+              err.textContent = e.message;
+              return false;
+            } finally {
+              sending = false;
+              busy(false);
+            }
+          }
+        }
+      ]
+    });
+  };
+
+  /* ---------------- Thème clair / sombre ---------------- */
+
+  function isDark() {
+    const bg = getComputedStyle(document.body).backgroundColor || '';
+    const m = bg.match(/\d+(\.\d+)?/g);
+    if (!m) return false;
+    const [r, g, b] = m.map(Number);
+    return (0.299 * r + 0.587 * g + 0.114 * b) < 128;
+  }
+  VMNet.isDark = isDark;
+
+  /* ---------------- Fenêtres métier ---------------- */
+
+  VMNet.dlg.network = async function (existing) {
+    const st = VMNet.state || {};
+    const e = existing || null;
+    const ipv = (s) => s === '' || ip2n(s) !== null;
+    const v = await VMNet.form({
+      title: e ? `Modifier le réseau « ${e.name} »` : 'Nouveau réseau virtuel',
+      wide: true,
+      intro: e && (e.active ? 'Le réseau sera redémarré pour appliquer les changements ; les VM allumées sont rebranchées automatiquement.' : null),
+      fields: [
+        { name: 'name', label: 'Nom', value: e ? e.name : '', placeholder: 'lab', disabled: !!e, help: 'Lettres, chiffres, « - » et « _ ».' },
+        {
+          name: 'mode', label: 'Type', type: 'select', value: e ? e.mode : 'isolated',
+          options: ['isolated', 'nat', 'route', 'l2'].map(m => ({ value: m, label: VMNet.modeLabel(m) + ' — ' + VMNet.modeHelp[m] }))
+        },
+        { name: 'subnet', label: 'Sous-réseau', value: e ? e.subnet : VMNet.suggestSubnet(st), placeholder: '10.10.10.0/24' },
+        { name: 'host_ip', label: 'Passerelle (Unraid)', value: e ? e.host_ip : '', placeholder: 'automatique (.1)', show: v => v.mode !== 'l2', help: 'Adresse d’Unraid dans ce réseau : passerelle, DHCP et DNS.' },
+        { name: 'dhcp_enabled', label: 'Serveur DHCP (distribue les adresses automatiquement)', type: 'checkbox', value: e ? e.dhcp.enabled : true },
+        { name: 'dhcp_start', label: 'Début de plage DHCP', value: e ? e.dhcp.start : '', placeholder: 'automatique', show: v => v.dhcp_enabled },
+        { name: 'dhcp_end', label: 'Fin de plage DHCP', value: e ? e.dhcp.end : '', placeholder: 'automatique', show: v => v.dhcp_enabled },
+        { name: 'domain', label: 'Domaine DNS interne', value: e ? e.dns.domain : '', placeholder: 'lab.lan (facultatif)', help: 'Les machines seront joignables par « nom.domaine ».' },
+        { name: 'docker_range', label: 'Plage pour les conteneurs Docker', value: e ? e.docker_range : '', placeholder: 'automatique (fin du sous-réseau)' },
+        { name: 'description', label: 'Description', value: e ? e.description : '', placeholder: 'facultatif' },
+        { name: 'autostart', label: 'Démarrer automatiquement avec Unraid', type: 'checkbox', value: e ? e.autostart : true },
+        { name: 'l2info', type: 'info', value: 'En mode « Niveau 2 », reliez ensuite un routeur virtuel à ce réseau : c’est lui qui fournira DHCP et DNS.', show: v => v.mode === 'l2' }
+      ],
+      validate: v => {
+        if (!e && !/^[A-Za-z0-9][A-Za-z0-9_-]{0,30}$/.test(v.name)) return 'Nom invalide.';
+        if (!cidr(v.subnet)) return 'Sous-réseau invalide (exemple : 10.10.10.0/24).';
+        for (const k of ['host_ip', 'dhcp_start', 'dhcp_end']) if (!ipv(v[k])) return 'Adresse IP invalide : ' + v[k];
+        if (v.docker_range && !cidr(v.docker_range)) return 'Plage Docker invalide (format CIDR).';
+        return '';
+      },
+      submit: e ? 'Enregistrer' : 'Créer',
+      send: v => e
+        ? ['update_network', { ...v, name: e.name }, 'Réseau mis à jour.']
+        : ['create_network', v, r => `Réseau « ${r.name} » créé (${r.bridge}).`]
+    });
+    return v || null;
+  };
+
+  VMNet.dlg.reservations = async function (net) {
+    const render = () => {
+      const n = (VMNet.state.networks || []).find(x => x.name === net.name) || net;
+      const resv = n.dhcp.hosts || [];
+      const leases = n.leases || [];
+      return h('div', null,
+        h('h4', { class: 'vmnet-h4' }, 'Réservations (IP fixe par adresse MAC)'),
+        resv.length ? h('table', { class: 'vmnet-table' },
+          h('thead', null, h('tr', null, h('th', null, 'MAC'), h('th', null, 'IP'), h('th', null, 'Nom'), h('th'))),
+          h('tbody', null, resv.map(r => h('tr', null, h('td', { class: 'vmnet-mono' }, r.mac), h('td', { class: 'vmnet-mono' }, r.ip), h('td', null, r.name || '—'),
+            h('td', null, h('button', {
+              class: 'vmnet-link-btn vmnet-danger-text', type: 'button', onclick: async () => {
+                if (await VMNet.run('del_dhcp_host', { net: n.name, mac: r.mac }, 'Réservation supprimée.')) swap();
+              }
+            }, 'Supprimer'))))))
+          : h('p', { class: 'vmnet-muted' }, 'Aucune réservation.'),
+        h('h4', { class: 'vmnet-h4' }, 'Baux DHCP en cours'),
+        leases.length ? h('table', { class: 'vmnet-table' },
+          h('thead', null, h('tr', null, h('th', null, 'MAC'), h('th', null, 'IP'), h('th', null, 'Nom'), h('th'))),
+          h('tbody', null, leases.map(l => h('tr', null, h('td', { class: 'vmnet-mono' }, l.mac), h('td', { class: 'vmnet-mono' }, l.ip), h('td', null, l.hostname || '—'),
+            h('td', null, resv.some(r => r.mac === l.mac) ? h('span', { class: 'vmnet-muted' }, 'réservée') : h('button', {
+              class: 'vmnet-link-btn', type: 'button', onclick: async () => {
+                if (await VMNet.run('add_dhcp_host', { net: n.name, mac: l.mac, ip: l.ip, hostname: l.hostname }, 'Adresse réservée.')) swap();
+              }
+            }, 'Rendre fixe'))))))
+          : h('p', { class: 'vmnet-muted' }, 'Aucun bail actif.'),
+        h('div', { class: 'vmnet-actions' }, h('button', {
+          class: 'vmnet-btn vmnet-primary', type: 'button', onclick: async () => {
+            const r = await VMNet.dlg.addReservation(n);
+            if (r) swap();
+          }
+        }, '+ Ajouter une réservation'))
+      );
+    };
+    const holder = h('div', null, render());
+    const swap = () => { holder.replaceChildren(render()); };
+    await VMNet.modal({ title: `DHCP du réseau « ${net.name} »`, body: holder, wide: true });
+  };
+
+  VMNet.dlg.addReservation = async function (n, mac, name) {
+    const v = await VMNet.form({
+      title: `Nouvelle réservation dans « ${n.name} »`,
+      intro: `Sous-réseau ${n.subnet}. La machine qui a cette adresse MAC recevra toujours la même IP.`,
+      fields: [
+        { name: 'mac', label: 'Adresse MAC', value: mac || '', placeholder: '52:54:00:12:34:56' },
+        { name: 'ip', label: 'Adresse IP', value: '', placeholder: 'ex. ' + (cidr(n.subnet) ? n2ip(cidr(n.subnet).net + 10) : '10.10.10.10') },
+        { name: 'hostname', label: 'Nom d’hôte', value: name || '', placeholder: 'facultatif' }
+      ],
+      validate: v => !/^([0-9a-f]{2}:){5}[0-9a-f]{2}$/i.test(v.mac) ? 'Adresse MAC invalide.' : (ip2n(v.ip) === null ? 'Adresse IP invalide.' : ''),
+      submit: 'Réserver',
+      send: v => ['add_dhcp_host', { net: n.name, ...v }, 'Réservation ajoutée.']
+    });
+    return v || null;
+  };
+
+  VMNet.dlg.dns = async function (net) {
+    const render = () => {
+      const n = (VMNet.state.networks || []).find(x => x.name === net.name) || net;
+      const list = n.dns.hosts || [];
+      return h('div', null,
+        h('p', { class: 'vmnet-p' }, n.dns.domain
+          ? `Domaine : ${n.dns.domain}. Les noms ci-dessous répondent aussi en « nom.${n.dns.domain} ».`
+          : 'Aucun domaine défini : les noms répondent sans suffixe. Vous pouvez en définir un dans les réglages du réseau.'),
+        h('p', { class: 'vmnet-muted' }, 'Les machines qui reçoivent leur adresse par DHCP sont aussi enregistrées automatiquement avec leur nom d’hôte.'),
+        list.length ? h('table', { class: 'vmnet-table' },
+          h('thead', null, h('tr', null, h('th', null, 'Nom'), h('th', null, 'IP'), h('th'))),
+          h('tbody', null, list.map(d => h('tr', null, h('td', null, d.name), h('td', { class: 'vmnet-mono' }, d.ip),
+            h('td', null, h('button', {
+              class: 'vmnet-link-btn vmnet-danger-text', type: 'button', onclick: async () => {
+                if (await VMNet.run('del_dns_host', { net: n.name, ip: d.ip, hostname: d.name }, 'Entrée supprimée.')) swap();
+              }
+            }, 'Supprimer'))))))
+          : h('p', { class: 'vmnet-muted' }, 'Aucune entrée manuelle.'),
+        h('div', { class: 'vmnet-actions' }, h('button', {
+          class: 'vmnet-btn vmnet-primary', type: 'button', onclick: async () => {
+            const v = await VMNet.form({
+              title: 'Nouvelle entrée DNS',
+              fields: [
+                { name: 'hostname', label: 'Nom', placeholder: 'nas' },
+                { name: 'ip', label: 'Adresse IP', placeholder: cidr(n.subnet) ? n2ip(cidr(n.subnet).net + 20) : '' }
+              ],
+              validate: v => !/^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/.test(v.hostname) ? 'Nom invalide.' : (ip2n(v.ip) === null ? 'Adresse IP invalide.' : ''),
+              submit: 'Ajouter',
+              send: v => ['add_dns_host', { net: n.name, ...v }, 'Entrée DNS ajoutée.']
+            });
+            if (v) swap();
+          }
+        }, '+ Ajouter une entrée'))
+      );
+    };
+    const holder = h('div', null, render());
+    const swap = () => holder.replaceChildren(render());
+    await VMNet.modal({ title: `DNS interne du réseau « ${net.name} »`, body: holder, wide: true });
+  };
+
+  VMNet.dlg.router = async function (existing) {
+    const e = existing || null;
+    const v = await VMNet.form({
+      title: e ? `Routeur « ${e.label} »` : 'Nouveau routeur virtuel',
+      intro: e ? null : 'Le routeur est un petit conteneur Docker (Alpine + dnsmasq). Reliez-le ensuite à vos réseaux : il route entre eux, fournit l’accès Internet et, pour les réseaux « Niveau 2 », le DHCP et le DNS. La première création télécharge l’image de base (Internet nécessaire).',
+      fields: [
+        { name: 'label', label: 'Nom', value: e ? e.label : 'Routeur', placeholder: 'Routeur' },
+        { name: 'nat', label: 'Accès Internet (NAT) pour les réseaux reliés', type: 'checkbox', value: e ? e.nat : true },
+        { name: 'forward', label: 'Autoriser le trafic entre les réseaux reliés', type: 'checkbox', value: e ? e.forward : true }
+      ],
+      submit: e ? 'Enregistrer' : 'Créer',
+      send: v => e ? ['update_router', { id: e.rid, ...v }, 'Routeur mis à jour.'] : ['create_router', v, 'Routeur créé.']
+    });
+    return v || null;
+  };
+
+  /** Relie un élément (VM, conteneur, routeur) à un réseau ou pont. */
+  VMNet.dlg.link = async function (sourceId, targetId) {
+    const src = VMNet.find(sourceId);
+    const tgt = VMNet.find(targetId);
+    if (!src || !tgt) return null;
+    const tName = VMNet.targetLabel(targetId);
+    const tNet = tgt.kind === 'net' ? tgt.obj : null;
+    if (tNet && !tNet.active) { VMNet.toast(`Le réseau « ${tNet.name} » est arrêté : démarrez-le d’abord.`, 'error'); return null; }
+    if (src.kind === 'vm') {
+      const running = src.obj.state === 'running';
+      const canReserve = tNet && tNet.subnet && tNet.services_by !== 'none';
+      const v = await VMNet.form({
+        title: `Relier « ${src.obj.name} » à « ${tName} »`,
+        intro: (running ? 'La VM est allumée : la carte réseau est ajoutée à chaud (et enregistrée pour les prochains démarrages).' : 'Une carte réseau sera ajoutée à la VM.') +
+          (tNet && tNet.subnet ? ` Sous-réseau : ${tNet.subnet}.` : ''),
+        fields: [
+          { name: 'model', label: 'Modèle de carte', type: 'select', value: 'virtio', options: [{ value: 'virtio', label: 'virtio (recommandé)' }, { value: 'e1000', label: 'e1000 (compatibilité)' }, { value: 'rtl8139', label: 'rtl8139 (ancien)' }] },
+          canReserve ? { name: 'fixed', label: 'Donner une IP fixe à cette VM (réservation DHCP)', type: 'checkbox', value: false } : null,
+          canReserve ? { name: 'reserve_ip', label: 'IP fixe', placeholder: n2ip(cidr(tNet.subnet).net + 10), show: v => v.fixed } : null
+        ].filter(Boolean),
+        validate: v => (v.fixed && ip2n(v.reserve_ip) === null) ? 'Adresse IP invalide.' : '',
+        submit: 'Relier',
+        send: v => ['link_vm', { vm: src.obj.name, target: targetId, model: v.model, reserve_ip: v.fixed ? v.reserve_ip : '' }, r => `VM reliée (MAC ${r.mac}).`]
+      });
+      return v || null;
+    }
+    if (src.kind === 'ct') {
+      const v = await VMNet.form({
+        title: `Relier le conteneur « ${src.obj.name} » à « ${tName} »`,
+        intro: tNet
+          ? `Le conteneur reçoit une deuxième interface dans ${tNet.subnet} et peut parler directement aux VM.` + (tNet.docker_range ? ` Plage Docker : ${tNet.docker_range}.` : '')
+          : 'Le conteneur est relié au réseau Docker personnalisé créé par Unraid pour ce pont.',
+        fields: [{ name: 'ip', label: 'Adresse IP', placeholder: 'automatique' }],
+        validate: v => (v.ip && ip2n(v.ip) === null) ? 'Adresse IP invalide.' : '',
+        submit: 'Relier',
+        send: v => ['link_container', { container: src.obj.name, target: targetId, ip: v.ip }, r => `Conteneur relié${r.ip ? ' (' + r.ip + ')' : ''}.`]
+      });
+      return v || null;
+    }
+    if (src.kind === 'rt') {
+      if (!tNet) { VMNet.toast('Un routeur se relie à un réseau virtuel, pas à br0 ni à un VLAN.', 'error'); return null; }
+      const v = await VMNet.form({
+        title: `Relier le routeur « ${src.obj.label} » à « ${tName} »`,
+        intro: tNet.mode === 'l2'
+          ? 'Ce réseau n’a pas de services : le routeur deviendra sa passerelle et lui fournira DHCP et DNS.'
+          : 'Le routeur aura une adresse dans ce réseau. La passerelle des VM reste Unraid : les machines des réseaux « Niveau 2 » derrière le routeur pourront joindre ce réseau ; dans l’autre sens, il faudra ajouter une route dans les VM (le panneau du lien indique la commande).',
+        fields: [{ name: 'ip', label: 'Adresse du routeur', placeholder: 'automatique' }],
+        validate: v => (v.ip && ip2n(v.ip) === null) ? 'Adresse IP invalide.' : '',
+        submit: 'Relier',
+        send: v => ['link_router', { id: src.obj.rid, target: targetId, ip: v.ip }, r => `Routeur relié (${r.ip}).`]
+      });
+      return v || null;
+    }
+    return null;
+  };
+
+  /* ---------------- Actions simples ---------------- */
+
+  VMNet.act.deleteNetwork = async n => {
+    if (await VMNet.confirm('Supprimer le réseau', `Supprimer le réseau « ${n.name} » ? Les conteneurs et routeurs reliés seront détachés. Les VM doivent être déconnectées avant.`, true))
+      return VMNet.run('delete_network', { name: n.name }, 'Réseau supprimé.');
+  };
+  VMNet.act.netOp = (n, op) => VMNet.run('network_op', { name: n.name, op }, {
+    start: 'Réseau démarré.', stop: 'Réseau arrêté.', autostart_on: 'Démarrage automatique activé.', autostart_off: 'Démarrage automatique désactivé.'
+  }[op]);
+  VMNet.act.stopNetwork = async n => {
+    if (await VMNet.confirm('Arrêter le réseau', `Arrêter « ${n.name} » ? Les VM et conteneurs reliés perdront la connexion à ce réseau jusqu’à son redémarrage.`))
+      return VMNet.act.netOp(n, 'stop');
+  };
+  VMNet.act.unlinkVm = async (vm, iface) => {
+    if (await VMNet.confirm('Déconnecter la VM', `Retirer la carte réseau ${iface.mac} de « ${vm.name} » (réseau ${VMNet.targetLabel(iface.target || iface.source)}) ?`, true))
+      return VMNet.run('unlink_vm', { vm: vm.name, mac: iface.mac }, 'Carte réseau retirée.');
+  };
+  VMNet.act.unlinkCt = async (ct, link) => {
+    if (await VMNet.confirm('Déconnecter le conteneur', `Retirer « ${ct.name} » du réseau ${VMNet.targetLabel(link.target)} ?`, true))
+      return VMNet.run('unlink_container', { container: ct.name, target: link.target }, 'Conteneur déconnecté.');
+  };
+  VMNet.act.unlinkRt = async (rt, link) => {
+    if (await VMNet.confirm('Déconnecter le routeur', `Retirer « ${rt.label} » du réseau ${VMNet.targetLabel(link.target)} ?`, true))
+      return VMNet.run('unlink_router', { id: rt.rid, target: link.target }, 'Routeur déconnecté.');
+  };
+  VMNet.act.deleteRouter = async rt => {
+    if (await VMNet.confirm('Supprimer le routeur', `Supprimer « ${rt.label} » et son conteneur ?`, true))
+      return VMNet.run('delete_router', { id: rt.rid }, 'Routeur supprimé.');
+  };
+  VMNet.act.reapply = () => VMNet.run('reapply', {}, r => r.report && r.report.length ? 'Réappliqué : ' + r.report.join(' · ') : 'Tout est déjà en place.');
+
+  /* ---------------- Démarrage ---------------- */
+
+  function boot() {
+    document.querySelectorAll('.vmnet').forEach(el => el.classList.toggle('vmnet-dark', isDark()));
+    VMNet.refresh();
+    // Rafraîchissement léger toutes les 20 s quand la page est visible et qu'aucune fenêtre n'est ouverte.
+    setInterval(() => {
+      if (document.visibilityState === 'visible' && !document.querySelector('.vmnet-overlay') && !VMNet.dragging) VMNet.refresh();
+    }, 20000);
+  }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot);
+  else setTimeout(boot, 0);
+})();
+]]></INLINE>
+</FILE>
+<FILE Name="&plugdir;/assets/topology.js">
+<INLINE><![CDATA[/* vmnetworks - onglet « Topologie » : vue graphique des réseaux, VM, conteneurs et routeurs */
+(function () {
+  'use strict';
+  const V = window.VMNet;
+  if (!V) return;
+  const h = V.h;
+  const NS = 'http://www.w3.org/2000/svg';
+
+  function s(tag, attrs, ...children) {
+    const e = document.createElementNS(NS, tag);
+    if (attrs) for (const [k, v] of Object.entries(attrs)) if (v !== null && v !== undefined && v !== false) e.setAttribute(k, v);
+    for (const c of children.flat()) {
+      if (c === null || c === undefined || c === false) continue;
+      e.appendChild(c instanceof Node ? c : document.createTextNode(String(c)));
+    }
+    return e;
+  }
+
+  const SIZE = { net: [220, 58], br: [190, 52], uplink: [200, 52], vm: [168, 50], ct: [168, 50], rt: [176, 50] };
+  const ROWS = [
+    ['top', n => n.kind === 'uplink' || n.kind === 'br', 56],
+    ['rt', n => n.kind === 'rt', 168],
+    ['net', n => n.kind === 'net', 292],
+    ['vm', n => n.kind === 'vm', 432],
+    ['ct', n => n.kind === 'ct', 560]
+  ];
+
+  let root, canvas, svg, gEdges, gNodes, gTemp, panel, idleToggle;
+  let nodes = new Map();
+  let edges = [];
+  let selected = null;
+  let showIdle = false;
+  let W = 0, H = 600;
+  let labelBoxes = [];
+  let gesture = null;
+  let saveTimer = null;
+  let lastState = null;
+
+  /* ---------------- Construction du graphe ---------------- */
+
+  function buildGraph(st) {
+    const prev = new Map([...nodes].map(([id, n]) => [id, { x: n.x, y: n.y }]));
+    const saved = st.layout || {};
+    nodes = new Map();
+    edges = [];
+    const add = (id, kind, obj) => {
+      const [w, hh] = SIZE[kind];
+      const p = prev.get(id) || saved[id] || null;
+      nodes.set(id, { id, kind, obj, w, h: hh, x: p ? +p.x : null, y: p ? +p.y : null });
+    };
+    const upBridge = (st.bridges || []).find(b => b.uplink);
+    if (!upBridge && st.uplink && st.uplink.dev) add('uplink', 'uplink', st.uplink);
+    (st.bridges || []).forEach(b => add(b.id, 'br', b));
+    (st.networks || []).forEach(n => add(n.id, 'net', n));
+    (st.routers || []).forEach(r => add(r.id, 'rt', r));
+    (st.vms || []).forEach(v => add(v.id, 'vm', v));
+    (st.containers || []).filter(c => showIdle || c.links.length).forEach(c => add(c.id, 'ct', c));
+    const upId = upBridge ? upBridge.id : 'uplink';
+
+    (st.networks || []).forEach(n => {
+      if ((n.mode === 'nat' || n.mode === 'route') && nodes.has(upId))
+        edges.push({ id: 'e:up:' + n.id, from: n.id, to: upId, kind: 'uplink', label: n.mode === 'nat' ? 'NAT' : 'routé' });
+    });
+    (st.routers || []).forEach(r => {
+      if (r.nat && r.links.length && nodes.has(upId)) edges.push({ id: 'e:up:' + r.id, from: r.id, to: upId, kind: 'uplink', label: 'NAT' });
+      r.links.forEach(l => {
+        if (nodes.has(l.target)) edges.push({ id: 'e:rt:' + r.id + '>' + l.target, from: r.id, to: l.target, kind: 'rt', label: l.ip, broken: !l.connected, data: { rt: r, link: l } });
+      });
+    });
+    (st.vms || []).forEach(vm => vm.ifaces.forEach(i => {
+      if (i.target && nodes.has(i.target))
+        edges.push({ id: 'e:vm:' + vm.id + '>' + i.mac, from: vm.id, to: i.target, kind: 'vm', label: i.ip || '', off: vm.state !== 'running', data: { vm, iface: i } });
+    }));
+    (st.containers || []).forEach(c => c.links.forEach(l => {
+      if (nodes.has(c.id) && nodes.has(l.target))
+        edges.push({ id: 'e:ct:' + c.id + '>' + l.target, from: c.id, to: l.target, kind: 'ct', label: l.ip || '', broken: !l.connected, data: { ct: c, link: l } });
+    }));
+    if (selected && !(selected.type === 'node' ? nodes.has(selected.id) : edges.some(e => e.id === selected.id))) selected = null;
+  }
+
+  /* ---------------- Disposition ---------------- */
+
+  function layout(force) {
+    const pad = 24;
+    const targetsOf = id => edges.filter(e => e.from === id).map(e => nodes.get(e.to)).filter(n => n && n.x !== null);
+    const bary = n => { const t = targetsOf(n.id); return t.length ? t.reduce((a, b) => a + b.x, 0) / t.length : W / 2; };
+    // Rien n'est encore placé (première visite) : disposition complète.
+    if (![...nodes.values()].some(n => n.x !== null && n.y !== null)) force = true;
+    let shift = 0;
+    ROWS.forEach(([name, pred, baseY], r) => {
+      const all = [...nodes.values()].filter(pred);
+      const todo = force ? all : all.filter(n => n.x === null || n.y === null);
+      if (!todo.length) return;
+      if (name === 'vm' || name === 'ct' || name === 'rt') todo.sort((a, b) => bary(a) - bary(b));
+      const cell = todo[0].w + 22;
+      const perLine = Math.max(1, Math.floor((W - 2 * pad) / cell));
+      if (force) {
+        const lines = Math.ceil(todo.length / perLine);
+        todo.forEach((n, i) => {
+          const line = Math.floor(i / perLine), idx = i % perLine;
+          const count = Math.min(perLine, todo.length - line * perLine);
+          n.x = pad + (W - 2 * pad) * (idx + 0.5) / count;
+          n.y = baseY + shift + line * (n.h + 24);
+        });
+        shift += (lines - 1) * (todo[0].h + 24);
+      } else {
+        // Place les nouveaux éléments dans les trous de leur rangée.
+        const fixed = all.filter(n => n.x !== null && n.y !== null);
+        const before = fixed.length ? Math.max(...fixed.map(n => n.y)) : baseY + shift;
+        todo.forEach(n => {
+          let line = 0;
+          for (;;) {
+            const y = baseY + shift + line * (n.h + 24);
+            const want = bary(n);
+            const cands = [];
+            for (let x = pad + n.w / 2; x <= W - pad - n.w / 2; x += cell / 2) cands.push(x);
+            cands.sort((a, b) => Math.abs(a - want) - Math.abs(b - want));
+            const free = cands.find(x => !fixed.some(o => Math.abs(o.x - x) < (o.w + n.w) / 2 + 12 && Math.abs(o.y - y) < (o.h + n.h) / 2 + 10));
+            if (free !== undefined) { n.x = free; n.y = y; fixed.push(n); break; }
+            line++;
+            if (line > 30) { n.x = W / 2; n.y = y; break; }
+          }
+        });
+        // La rangée s'est agrandie : on descend d'autant les rangées suivantes déjà placées.
+        const grow = Math.max(...todo.map(n => n.y)) - before;
+        if (grow > 0) {
+          const later = ROWS.slice(r + 1).map(row => row[1]);
+          nodes.forEach(o => { if (o.y !== null && !todo.includes(o) && later.some(p => p(o))) o.y += grow; });
+          shift += grow;
+        }
+      }
+    });
+  }
+
+  function overlapping() {
+    const list = [...nodes.values()].filter(n => n.x !== null && n.y !== null);
+    for (let i = 0; i < list.length; i++) for (let j = i + 1; j < list.length; j++) {
+      const p = list[i], q = list[j];
+      if (Math.abs(p.x - q.x) < (p.w + q.w) / 2 + 6 && Math.abs(p.y - q.y) < (p.h + q.h) / 2 + 6) return true;
+    }
+    return false;
+  }
+
+  /* ---------------- Dessin ---------------- */
+
+  function fit(text, w, px) {
+    text = String(text || '');
+    const max = Math.max(4, Math.floor(w / (px || 7)));
+    return text.length > max ? text.slice(0, max - 1) + '…' : text;
+  }
+
+  function icon(kind) {
+    const g = s('g', { class: 'vn-icon', transform: 'translate(12,13)' });
+    if (kind === 'vm') {
+      g.append(s('rect', { x: 0, y: 2, width: 22, height: 15, rx: 2 }), s('path', { d: 'M7 21h8M11 17v4' }));
+    } else if (kind === 'ct') {
+      g.append(s('path', { d: 'M11 1l10 5v11l-10 5-10-5V6z M1 6l10 5 10-5 M11 11v11' }));
+    } else if (kind === 'rt') {
+      g.append(s('circle', { cx: 11, cy: 11, r: 10 }), s('path', { d: 'M5 8h10l-3-3 M17 14H7l3 3' }));
+    } else if (kind === 'net') {
+      g.append(s('path', { d: 'M1 11h20 M4 11V5 M11 11V5 M18 11V5 M4 11v6 M11 11v6 M18 11v6' }), s('circle', { cx: 4, cy: 4, r: 2 }), s('circle', { cx: 11, cy: 4, r: 2 }), s('circle', { cx: 18, cy: 4, r: 2 }));
+    } else if (kind === 'br') {
+      g.append(s('rect', { x: 3, y: 4, width: 16, height: 12, rx: 2 }), s('path', { d: 'M7 16v4 M11 16v4 M15 16v4 M7 8h8' }));
+    } else {
+      g.append(s('path', { d: 'M6 18h11a5 5 0 0 0 0-10 7 7 0 0 0-13 2 4 4 0 0 0 2 8z' }));
+    }
+    return g;
+  }
+
+  function nodeText(n) {
+    const o = n.obj;
+    switch (n.kind) {
+      case 'net': return [o.name, (o.subnet || 'sans adresse') + ' · ' + V.modeLabel(o.mode)];
+      case 'br': return [o.name + (o.vlan !== null ? ' · VLAN ' + o.vlan : ''), (o.ip || 'sans adresse') + (o.link ? '' : ' · débranché')];
+      case 'uplink': return ['LAN / Internet', (o.dev || '?') + (o.wifi ? ' (Wi-Fi)' : '') + (o.ip ? ' · ' + o.ip.split('/')[0] : '')];
+      case 'vm': return [o.name, o.state === 'running' ? 'allumée' : 'éteinte'];
+      case 'ct': return [o.name, o.state === 'running' ? 'conteneur' : 'conteneur · ' + o.state];
+      case 'rt': return [o.label, 'routeur' + (o.nat ? ' · NAT' : '') + (o.state === 'running' ? '' : ' · ' + o.state)];
+    }
+    return [n.id, ''];
+  }
+
+  function statusClass(n) {
+    const o = n.obj;
+    if (n.kind === 'net') return o.active ? 'vn-ok' : 'vn-down';
+    if (n.kind === 'vm' || n.kind === 'ct' || n.kind === 'rt') return o.state === 'running' ? 'vn-ok' : 'vn-down';
+    if (n.kind === 'br') return o.link ? 'vn-ok' : 'vn-warn';
+    return 'vn-ok';
+  }
+
+  function drawNode(n) {
+    const [title, sub] = nodeText(n);
+    const g = s('g', {
+      class: `vn-node vn-${n.kind}` + (n.kind === 'net' ? ' vn-mode-' + n.obj.mode : ''),
+      'data-id': n.id, transform: `translate(${n.x - n.w / 2},${n.y - n.h / 2})`
+    });
+    g.append(
+      s('title', null, title + (sub ? ' — ' + sub : '')),
+      s('rect', { class: 'vn-box', width: n.w, height: n.h, rx: n.kind === 'net' ? 14 : 9 }),
+      n.kind === 'net' ? s('rect', { class: 'vn-bar', x: 0, y: 0, width: 7, height: n.h, rx: 3 }) : null,
+      icon(n.kind),
+      s('text', { class: 'vn-title', x: 44, y: n.h / 2 - 3 }, fit(title, n.w - 64, 7.4)),
+      s('text', { class: 'vn-sub', x: 44, y: n.h / 2 + 13 }, fit(sub, n.w - 54, 6.1)),
+      s('circle', { class: 'vn-dot ' + statusClass(n), cx: n.w - 12, cy: 12, r: 4.5 })
+    );
+    if (n.kind === 'vm' || n.kind === 'ct' || n.kind === 'rt') {
+      g.append(s('g', { class: 'vn-port', transform: `translate(${n.w},${n.h / 2})` },
+        s('title', null, 'Glisser vers un réseau pour relier'),
+        s('circle', { r: 9 }), s('path', { d: 'M-4 0h8M0 -4v8' })));
+    }
+    return g;
+  }
+
+  function anchor(n, other, dx) {
+    const dy = other.y - n.y;
+    if (Math.abs(dy) < n.h / 2 + 8) {
+      return { x: other.x > n.x ? n.x + n.w / 2 : n.x - n.w / 2, y: n.y, dir: 'h' };
+    }
+    let ax = n.x + (dx || 0);
+    if (n.kind === 'net' || n.kind === 'br' || n.kind === 'uplink') ax = Math.max(n.x - n.w / 2 + 18, Math.min(n.x + n.w / 2 - 18, other.x));
+    return { x: ax, y: dy > 0 ? n.y + n.h / 2 : n.y - n.h / 2, dir: 'v' };
+  }
+
+  function curve(a, b, t) {
+    let c1, c2;
+    if (a.dir === 'v' && b.dir === 'v') { const my = (a.y + b.y) / 2; c1 = [a.x, my]; c2 = [b.x, my]; }
+    else { const mx = (a.x + b.x) / 2; c1 = [mx, a.y]; c2 = [mx, b.y]; }
+    const d = `M${a.x},${a.y} C${c1[0]},${c1[1]} ${c2[0]},${c2[1]} ${b.x},${b.y}`;
+    // Point de la courbe où poser l'étiquette (t = 0 au départ, 1 à l'arrivée).
+    const u = 1 - t, k = [u * u * u, 3 * u * u * t, 3 * u * t * t, t * t * t];
+    const mid = [k[0] * a.x + k[1] * c1[0] + k[2] * c2[0] + k[3] * b.x, k[0] * a.y + k[1] * c1[1] + k[2] * c2[1] + k[3] * b.y];
+    return { d, mid };
+  }
+
+  function drawEdge(e) {
+    const F = nodes.get(e.from), T = nodes.get(e.to);
+    if (!F || !T || F.x === null || T.x === null) return;
+    // Plusieurs liens partant d'une même VM : départs répartis sur la largeur.
+    let dx = 0;
+    if (F.kind === 'vm' || F.kind === 'ct' || F.kind === 'rt') {
+      const sib = edges.filter(x => x.from === F.id && nodes.get(x.to)?.x != null).sort((a, b) => nodes.get(a.to).x - nodes.get(b.to).x);
+      const k = sib.length, i = sib.indexOf(e);
+      if (k > 1) dx = (i - (k - 1) / 2) * Math.min(26, (F.w - 50) / (k - 1));
+    }
+    const A = anchor(F, T, dx), B = anchor(T, F);
+    const { d } = curve(A, B, 0.5);
+    // L'IP d'une VM ou d'un conteneur s'affiche près d'elle ; celle d'un routeur, près du réseau.
+    // On essaie plusieurs positions le long du lien pour ne chevaucher ni un élément ni une autre étiquette.
+    const ts = e.kind === 'vm' || e.kind === 'ct' ? [0.1, 0.17, 0.24, 0.31, 0.38, 0.45, 0.52, 0.6]
+      : e.kind === 'rt' ? [0.9, 0.83, 0.76, 0.69, 0.62, 0.55, 0.48] : [0.5, 0.42, 0.58, 0.34, 0.66];
+    let mid = null;
+    if (e.label) {
+      const w = e.label.length * 6.2 + 10;
+      const box = t => { const m = curve(A, B, t).mid; return { m, x1: m[0] - w / 2 - 2, x2: m[0] + w / 2 + 2, y1: m[1] - 11, y2: m[1] + 10 }; };
+      const hits = b => labelBoxes.some(o => b.x1 < o.x2 && o.x1 < b.x2 && b.y1 < o.y2 && o.y1 < b.y2) ||
+        [...nodes.values()].some(n => n.x !== null && b.x1 < n.x + n.w / 2 && n.x - n.w / 2 < b.x2 && b.y1 < n.y + n.h / 2 && n.y - n.h / 2 < b.y2);
+      const best = ts.map(box).find(b => !hits(b)) || box(ts[0]);
+      labelBoxes.push(best);
+      mid = best.m;
+    }
+    const g = s('g', { class: `vn-edge vn-edge-${e.kind}` + (e.broken ? ' vn-broken' : '') + (e.off ? ' vn-off' : ''), 'data-edge': e.id });
+    g.append(s('path', { class: 'vn-hit', d }), s('path', { class: 'vn-line', d }));
+    if (e.label) {
+      const w = e.label.length * 6.2 + 10;
+      g.append(s('rect', { class: 'vn-lbl-bg', x: mid[0] - w / 2, y: mid[1] - 9, width: w, height: 17, rx: 8 }),
+        s('text', { class: 'vn-lbl', x: mid[0], y: mid[1] + 4, 'text-anchor': 'middle' }, e.label));
+    }
+    gEdges.appendChild(g);
+  }
+
+  function draw() {
+    if (!svg || W <= 0) return;
+    let maxY = 0;
+    nodes.forEach(n => { if (n.y !== null) maxY = Math.max(maxY, n.y + n.h / 2); });
+    H = Math.max(520, Math.ceil(maxY + 50));
+    svg.setAttribute('viewBox', `0 0 ${W} ${H}`);
+    svg.setAttribute('height', H);
+    gEdges.replaceChildren();
+    gNodes.replaceChildren();
+    labelBoxes = [];
+    edges.forEach(drawEdge);
+    nodes.forEach(n => { if (n.x !== null) gNodes.appendChild(drawNode(n)); });
+    applySelection();
+  }
+
+  function redrawEdges() {
+    gEdges.replaceChildren();
+    labelBoxes = [];
+    edges.forEach(drawEdge);
+    applySelection();
+  }
+
+  function applySelection() {
+    svg.querySelectorAll('.vn-selected').forEach(el => el.classList.remove('vn-selected'));
+    if (!selected) return;
+    const el = selected.type === 'node'
+      ? gNodes.querySelector(`[data-id="${CSS.escape(selected.id)}"]`)
+      : gEdges.querySelector(`[data-edge="${CSS.escape(selected.id)}"]`);
+    if (el) el.classList.add('vn-selected');
+    if (selected.type === 'node') {
+      edges.filter(e => e.from === selected.id || e.to === selected.id).forEach(e => {
+        gEdges.querySelector(`[data-edge="${CSS.escape(e.id)}"]`)?.classList.add('vn-related');
+      });
+    }
+  }
+
+  /* ---------------- Interactions ---------------- */
+
+  function toSvg(ev) {
+    const pt = svg.createSVGPoint();
+    pt.x = ev.clientX; pt.y = ev.clientY;
+    const m = svg.getScreenCTM();
+    return m ? pt.matrixTransform(m.inverse()) : { x: 0, y: 0 };
+  }
+
+  function canLink(src, tgt) {
+    if (!src || !tgt || src.id === tgt.id) return false;
+    if (tgt.kind === 'net') return true;
+    if (tgt.kind === 'br') return src.kind !== 'rt';
+    return false;
+  }
+
+  function nodeAt(ev) {
+    const el = document.elementFromPoint(ev.clientX, ev.clientY);
+    const g = el && el.closest ? el.closest('.vn-node') : null;
+    return g ? nodes.get(g.dataset.id) : null;
+  }
+
+  function onDown(ev) {
+    if (ev.button !== undefined && ev.button !== 0) return;
+    const port = ev.target.closest('.vn-port');
+    const nodeEl = ev.target.closest('.vn-node');
+    const edgeEl = ev.target.closest('.vn-edge');
+    const p = toSvg(ev);
+    if (port && nodeEl) {
+      const n = nodes.get(nodeEl.dataset.id);
+      gesture = { type: 'link', src: n, start: p };
+      gTemp.replaceChildren(s('path', { class: 'vn-temp', d: `M${n.x + n.w / 2},${n.y} L${p.x},${p.y}` }));
+      svg.classList.add('vn-linking');
+      nodes.forEach(o => { if (canLink(n, o)) gNodes.querySelector(`[data-id="${CSS.escape(o.id)}"]`)?.classList.add('vn-target'); });
+      ev.preventDefault();
+    } else if (nodeEl) {
+      const n = nodes.get(nodeEl.dataset.id);
+      gesture = { type: 'drag', n, start: p, ox: n.x, oy: n.y, moved: false, el: nodeEl };
+      V.dragging = true;
+      ev.preventDefault();
+    } else if (edgeEl) {
+      select({ type: 'edge', id: edgeEl.dataset.edge });
+    } else {
+      select(null);
+    }
+  }
+
+  function onMove(ev) {
+    if (!gesture) return;
+    const p = toSvg(ev);
+    if (gesture.type === 'drag') {
+      const n = gesture.n;
+      const dx = p.x - gesture.start.x, dy = p.y - gesture.start.y;
+      if (Math.abs(dx) + Math.abs(dy) > 3) gesture.moved = true;
+      n.x = Math.max(n.w / 2 + 2, Math.min(W - n.w / 2 - 2, gesture.ox + dx));
+      n.y = Math.max(n.h / 2 + 2, gesture.oy + dy);
+      gesture.el.setAttribute('transform', `translate(${n.x - n.w / 2},${n.y - n.h / 2})`);
+      redrawEdges();
+    } else if (gesture.type === 'link') {
+      const n = gesture.src;
+      const t = nodeAt(ev);
+      gNodes.querySelectorAll('.vn-hover').forEach(el => el.classList.remove('vn-hover'));
+      let end = p;
+      if (t && canLink(n, t)) {
+        gNodes.querySelector(`[data-id="${CSS.escape(t.id)}"]`)?.classList.add('vn-hover');
+        end = { x: t.x, y: t.y };
+      }
+      const sx = n.x + n.w / 2, sy = n.y;
+      gTemp.firstChild?.setAttribute('d', `M${sx},${sy} C${sx + 60},${sy} ${end.x},${(sy + end.y) / 2} ${end.x},${end.y}`);
+    }
+  }
+
+  function onUp(ev) {
+    if (!gesture) return;
+    const g = gesture;
+    gesture = null;
+    if (g.type === 'drag') {
+      V.dragging = false;
+      if (!g.moved) select({ type: 'node', id: g.n.id });
+      else { draw(); scheduleSave(); }
+    } else if (g.type === 'link') {
+      gTemp.replaceChildren();
+      svg.classList.remove('vn-linking');
+      gNodes.querySelectorAll('.vn-target, .vn-hover').forEach(el => el.classList.remove('vn-target', 'vn-hover'));
+      const t = nodeAt(ev);
+      if (t && canLink(g.src, t)) V.dlg.link(g.src.id, t.id);
+      else if (t) V.toast(g.src.kind === 'rt' ? 'Un routeur se relie à un réseau virtuel.' : 'Relâchez sur un réseau ou un pont.', 'info');
+    }
+  }
+
+  function scheduleSave() {
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(() => {
+      const lay = {};
+      nodes.forEach((n, id) => { if (n.x !== null) lay[id] = { x: Math.round(n.x), y: Math.round(n.y) }; });
+      if (V.state) V.state.layout = lay;
+      V.api('save_layout', { layout: lay }).catch(e => V.toast(e.message, 'error'));
+    }, 700);
+  }
+
+  function select(sel) {
+    selected = sel;
+    applySelection();
+    renderPanel();
+  }
+
+  /* ---------------- Panneau latéral ---------------- */
+
+  function btn(label, onclick, cls) { return h('button', { type: 'button', class: 'vmnet-btn vmnet-sm ' + (cls || ''), onclick }, label); }
+  function kv(k, v) { return h('div', { class: 'vmnet-pkv' }, h('span', null, k), h('strong', null, v)); }
+
+  function linkPicker(src) {
+    const st = lastState;
+    const opts = [h('option', { value: '' }, 'Relier à…')];
+    (st.networks || []).filter(n => n.active && canLink(src, { kind: 'net', id: n.id })).forEach(n => opts.push(h('option', { value: n.id }, n.name)));
+    if (src.kind !== 'rt') (st.bridges || []).forEach(b => opts.push(h('option', { value: b.id }, V.targetLabel(b.id))));
+    const sel = h('select', { class: 'vmnet-select-sm', onchange: () => { if (sel.value) { V.dlg.link(src.id, sel.value); sel.value = ''; } } }, opts);
+    return h('div', { class: 'vmnet-pick' }, sel);
+  }
+
+  function netOf(target) { return (lastState.networks || []).find(n => n.id === target) || null; }
+
+  function renderPanel() {
+    if (!panel) return;
+    const st = lastState || {};
+    if (!selected) {
+      panel.replaceChildren(
+        h('h4', { class: 'vmnet-h4' }, 'Mode d’emploi'),
+        h('ul', { class: 'vmnet-help' },
+          h('li', null, 'Glissez le ', h('span', { class: 'vmnet-plus' }, '+'), ' d’une VM, d’un conteneur ou d’un routeur jusqu’à un réseau pour les relier.'),
+          h('li', null, 'Cliquez sur un élément ou sur un lien pour voir ses détails et les actions possibles.'),
+          h('li', null, 'Déplacez les éléments à la souris : la disposition est mémorisée.')),
+        h('h4', { class: 'vmnet-h4' }, 'Légende'),
+        h('div', { class: 'vmnet-legend' },
+          ['nat', 'isolated', 'route', 'l2'].map(m => h('div', null, h('span', { class: 'vmnet-chip vn-chip-' + m }), V.modeLabel(m))),
+          h('div', null, h('span', { class: 'vmnet-chip vn-chip-br' }), 'Pont / VLAN Unraid'),
+          h('div', null, h('span', { class: 'vmnet-line-sample vn-ls-ct' }), 'Lien conteneur'),
+          h('div', null, h('span', { class: 'vmnet-line-sample vn-ls-rt' }), 'Lien routeur')),
+        st.uplink && st.uplink.wifi ? h('p', { class: 'vmnet-warn-box' }, 'Unraid est connecté en Wi-Fi : les VM ne peuvent pas utiliser br0. Utilisez un réseau NAT, ou branchez un câble Ethernet.') : null
+      );
+      return;
+    }
+    if (selected.type === 'edge') {
+      const e = edges.find(x => x.id === selected.id);
+      if (!e) { panel.replaceChildren(); return; }
+      const parts = [h('h4', { class: 'vmnet-h4' }, 'Lien')];
+      if (e.kind === 'vm') {
+        const { vm, iface } = e.data;
+        const n = netOf(iface.target);
+        parts.push(kv('VM', vm.name), kv('Réseau', V.targetLabel(iface.target)), kv('MAC', iface.mac), kv('IP', iface.ip || '—'), kv('Modèle', iface.model),
+          h('div', { class: 'vmnet-actions' },
+            n && n.services_by !== 'none' && !n.dhcp.hosts.some(r => r.mac === iface.mac) ? btn('Donner une IP fixe', () => V.dlg.addReservation(n, iface.mac, vm.name.toLowerCase().replace(/[^a-z0-9-]+/g, '-'))) : null,
+            btn('Déconnecter', () => V.act.unlinkVm(vm, iface), 'vmnet-danger')));
+      } else if (e.kind === 'ct') {
+        const { ct, link } = e.data;
+        parts.push(kv('Conteneur', ct.name), kv('Réseau', V.targetLabel(link.target)), kv('IP', link.ip || 'automatique'),
+          link.connected ? null : h('p', { class: 'vmnet-warn-box' }, 'Le conteneur n’est plus branché (recréé ou mis à jour ?). Cliquez sur « Réappliquer ».'),
+          h('div', { class: 'vmnet-actions' }, link.connected ? null : btn('Réappliquer', () => V.act.reapply()), btn('Déconnecter', () => V.act.unlinkCt(ct, link), 'vmnet-danger')));
+      } else if (e.kind === 'rt') {
+        const { rt, link } = e.data;
+        parts.push(kv('Routeur', rt.label), kv('Réseau', V.targetLabel(link.target)), kv('Adresse', link.ip), kv('Rôle', link.services ? 'passerelle + DHCP + DNS' : 'routage'));
+        // Réseau dont la passerelle reste Unraid : les VM doivent connaître la route vers les autres réseaux du routeur.
+        const others = link.services ? [] : rt.links.filter(l => l.target !== link.target)
+          .map(l => (V.state.networks || []).find(n => 'net:' + n.name === l.target)).filter(n => n && n.subnet);
+        if (others.length) {
+          const cmds = others.map(n => {
+            const c = n.subnet.split('/');
+            const mask = V.n2ip(+c[1] === 0 ? 0 : (0xFFFFFFFF << (32 - +c[1])) >>> 0);
+            return `ip route add ${n.subnet} via ${link.ip}\nroute -p add ${c[0]} mask ${mask} ${link.ip}`;
+          });
+          parts.push(h('p', { class: 'vmnet-p' }, `Les VM de ce réseau passent par Unraid pour sortir. Pour qu’elles joignent ${others.map(n => n.name).join(', ')}, ajoutez cette route dans la VM (Linux, puis Windows) :`),
+            h('pre', { class: 'vmnet-pre' }, cmds.join('\n')),
+            h('p', { class: 'vmnet-muted' }, 'Dans l’autre sens (depuis un réseau dont ce routeur est la passerelle), ça marche sans rien faire.'));
+        }
+        parts.push(h('div', { class: 'vmnet-actions' }, btn('Déconnecter', () => V.act.unlinkRt(rt, link), 'vmnet-danger')));
+      } else {
+        parts.push(h('p', { class: 'vmnet-p' }, e.label === 'NAT' ? 'Accès Internet par traduction d’adresses (NAT) via Unraid.' : 'Réseau routé : joignable depuis le LAN si votre box connaît la route.'));
+      }
+      panel.replaceChildren(...parts);
+      return;
+    }
+    const n = nodes.get(selected.id);
+    if (!n) { panel.replaceChildren(); return; }
+    const o = n.obj;
+    const parts = [];
+    if (n.kind === 'net') {
+      parts.push(h('h4', { class: 'vmnet-h4' }, o.name, ' ', h('span', { class: 'vmnet-mode vmnet-mode-' + o.mode }, V.modeLabel(o.mode))),
+        o.description ? h('p', { class: 'vmnet-muted' }, o.description) : null,
+        kv('État', o.active ? 'actif' : 'arrêté'), kv('Sous-réseau', o.subnet || '—'), kv('Pont', o.bridge),
+        o.host_ip ? kv('Passerelle Unraid', o.host_ip) : null,
+        kv('DHCP', o.dhcp.enabled ? `${o.dhcp.start} → ${o.dhcp.end}` : (o.dhcp.hosts.length ? 'réservations seules' : 'non')),
+        kv('Domaine', o.dns.domain || '—'), kv('Plage Docker', o.docker_range || '—'),
+        kv('Baux actifs', String(o.leases.length)),
+        o.mode === 'l2' && o.services_by === 'none' ? h('p', { class: 'vmnet-warn-box' }, 'Aucun DHCP ici : reliez un routeur virtuel, ou donnez des IP fixes dans les VM.') : null,
+        h('div', { class: 'vmnet-actions' },
+          o.system ? null : btn('Modifier', () => V.dlg.network(o)),
+          o.services_by !== 'none' && o.subnet ? btn('DHCP / IP fixes', () => V.dlg.reservations(o)) : null,
+          o.services_by !== 'none' && o.subnet ? btn('DNS', () => V.dlg.dns(o)) : null,
+          o.active ? (o.system ? null : btn('Arrêter', () => V.act.stopNetwork(o))) : btn('Démarrer', () => V.act.netOp(o, 'start')),
+          o.system ? null : btn('Supprimer', () => V.act.deleteNetwork(o), 'vmnet-danger')));
+      if (o.leases.length) {
+        parts.push(h('h4', { class: 'vmnet-h4' }, 'Baux DHCP'), h('table', { class: 'vmnet-table vmnet-compact' },
+          h('tbody', null, o.leases.map(l => h('tr', null, h('td', null, l.hostname || '—'), h('td', { class: 'vmnet-mono' }, l.ip))))));
+      }
+    } else if (n.kind === 'vm') {
+      parts.push(h('h4', { class: 'vmnet-h4' }, o.name), kv('État', o.state === 'running' ? 'allumée' : o.state));
+      o.ifaces.forEach(i => {
+        const net = netOf(i.target);
+        parts.push(h('div', { class: 'vmnet-card' },
+          kv('Réseau', V.targetLabel(i.target || i.source)), kv('MAC', i.mac), kv('IP', i.ip || '—'),
+          h('div', { class: 'vmnet-actions' },
+            net && net.services_by !== 'none' && !net.dhcp.hosts.some(r => r.mac === i.mac) ? btn('IP fixe', () => V.dlg.addReservation(net, i.mac, o.name.toLowerCase().replace(/[^a-z0-9-]+/g, '-'))) : null,
+            btn('Retirer', () => V.act.unlinkVm(o, i), 'vmnet-danger-text'))));
+      });
+      if (!o.ifaces.length) parts.push(h('p', { class: 'vmnet-muted' }, 'Aucune carte réseau.'));
+      parts.push(linkPicker(n));
+    } else if (n.kind === 'ct') {
+      parts.push(h('h4', { class: 'vmnet-h4' }, o.name), kv('État', o.state), kv('Image', o.image), kv('Réseaux Docker', o.docker_networks.join(', ') || '—'));
+      o.links.forEach(l => parts.push(h('div', { class: 'vmnet-card' }, kv('Réseau', V.targetLabel(l.target)), kv('IP', l.ip || 'auto'),
+        h('div', { class: 'vmnet-actions' }, btn('Retirer', () => V.act.unlinkCt(o, l), 'vmnet-danger-text')))));
+      parts.push(linkPicker(n));
+    } else if (n.kind === 'rt') {
+      parts.push(h('h4', { class: 'vmnet-h4' }, o.label), kv('État', o.state === 'running' ? 'en marche' : o.state),
+        kv('Internet (NAT)', o.nat ? 'oui' : 'non'), kv('Entre réseaux', o.forward ? 'autorisé' : 'bloqué'));
+      o.links.forEach(l => parts.push(h('div', { class: 'vmnet-card' }, kv('Réseau', V.targetLabel(l.target)), kv('Adresse', l.ip),
+        kv('Rôle', l.services ? 'passerelle + DHCP + DNS' : 'routage'),
+        h('div', { class: 'vmnet-actions' }, btn('Retirer', () => V.act.unlinkRt(o, l), 'vmnet-danger-text')))));
+      parts.push(linkPicker(n), h('div', { class: 'vmnet-actions' }, btn('Réglages', () => V.dlg.router(o)), btn('Supprimer', () => V.act.deleteRouter(o), 'vmnet-danger')));
+    } else if (n.kind === 'br') {
+      parts.push(h('h4', { class: 'vmnet-h4' }, o.name), kv('VLAN', o.vlan !== null ? String(o.vlan) : 'non'), kv('Adresse', o.ip || '—'), kv('Câble', o.link ? 'branché' : 'débranché'),
+        o.apipa ? h('p', { class: 'vmnet-warn-box' }, 'Adresse automatique 169.254 : ce pont n’a pas reçu d’adresse de votre box (câble débranché ?).') : null,
+        h('p', { class: 'vmnet-muted' }, 'Pont géré par Unraid (Réglages → Paramètres réseau). Les VM reliées ici sont directement sur votre réseau local' + (o.vlan !== null ? ' dans le VLAN ' + o.vlan : '') + '.'));
+    } else if (n.kind === 'uplink') {
+      parts.push(h('h4', { class: 'vmnet-h4' }, 'Sortie vers le LAN / Internet'), kv('Interface', o.dev + (o.wifi ? ' (Wi-Fi)' : '')), kv('Adresse', o.ip || '—'), kv('Passerelle', o.gw || '—'),
+        o.wifi ? h('p', { class: 'vmnet-warn-box' }, 'Connexion Wi-Fi : un pont ne peut pas passer par le Wi-Fi. Les réseaux NAT fonctionnent, br0 non.') : null);
+    }
+    panel.replaceChildren(...parts.filter(Boolean));
+  }
+
+  /* ---------------- Montage ---------------- */
+
+  function render(st) {
+    lastState = st;
+    if (!root) return;
+    if (!st.services.libvirt) {
+      canvas.replaceChildren(h('div', { class: 'vmnet-empty' }, h('strong', null, 'Le service VM n’est pas démarré.'), h('p', null, 'Activez les VM dans Réglages → Gestionnaire de VM.')));
+      svg = null;
+      return;
+    }
+    if (!svg || !svg.isConnected) mountSvg();
+    buildGraph(st);
+    if (W > 0) { layout(false); draw(); }
+    renderPanel();
+  }
+
+  function mountSvg() {
+    svg = s('svg', { class: 'vn-svg', xmlns: NS, width: '100%', height: H, preserveAspectRatio: 'xMinYMin meet' },
+      s('defs', null, s('pattern', { id: 'vn-grid', width: 24, height: 24, patternUnits: 'userSpaceOnUse' }, s('path', { d: 'M24 0H0V24', class: 'vn-gridline' }))),
+      s('rect', { class: 'vn-bg', width: '100%', height: '100%', fill: 'url(#vn-grid)' }));
+    gEdges = s('g', { class: 'vn-edges' });
+    gNodes = s('g', { class: 'vn-nodes' });
+    gTemp = s('g', { class: 'vn-tempg' });
+    svg.append(gEdges, gNodes, gTemp);
+    svg.addEventListener('pointerdown', onDown);
+    canvas.replaceChildren(svg);
+  }
+
+  function init() {
+    root = document.getElementById('vmnet-topology');
+    if (!root) return;
+    idleToggle = h('input', { type: 'checkbox', onchange: () => { showIdle = idleToggle.checked; if (lastState) render(lastState); } });
+    const toolbar = h('div', { class: 'vmnet-toolbar' },
+      h('button', { type: 'button', class: 'vmnet-btn vmnet-primary', onclick: () => V.dlg.network() }, '+ Réseau'),
+      h('button', { type: 'button', class: 'vmnet-btn', onclick: () => V.dlg.router() }, '+ Routeur'),
+      h('button', { type: 'button', class: 'vmnet-btn', onclick: () => { layout(true); draw(); scheduleSave(); } }, 'Disposition auto'),
+      h('button', { type: 'button', class: 'vmnet-btn', title: 'Rafraîchir', onclick: () => V.refresh() }, '↻'),
+      h('label', { class: 'vmnet-check' }, idleToggle, ' Afficher tous les conteneurs'),
+      h('div', { class: 'vmnet-grow' }),
+      h('span', { class: 'vmnet-muted vmnet-small' }, 'Glissez le + d’une VM vers un réseau pour la relier'));
+    canvas = h('div', { class: 'vn-canvas' }, h('p', { class: 'vmnet-muted', style: { padding: '12px' } }, 'Chargement…'));
+    panel = h('aside', { class: 'vn-panel' });
+    root.replaceChildren(toolbar, h('div', { class: 'vn-layout' }, canvas, panel));
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
+    // La largeur n'est connue que quand l'onglet est visible.
+    const ro = new ResizeObserver(() => {
+      const w = Math.floor(canvas.clientWidth);
+      if (w > 0 && Math.abs(w - W) > 4) {
+        const first = W === 0;
+        const ratio = first ? 1 : w / W;
+        W = w;
+        if (!first) nodes.forEach(n => { if (n.x !== null) n.x = Math.max(n.w / 2, Math.min(W - n.w / 2, n.x * ratio)); });
+        // Si la mise à l'échelle fait se toucher des éléments, on refait la disposition.
+        if (!first && overlapping()) layout(true);
+        if (lastState && svg) { layout(false); draw(); }
+      }
+    });
+    ro.observe(canvas);
+    V.on(render);
+  }
+
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
+  else init();
+})();
+]]></INLINE>
+</FILE>
+<FILE Name="&plugdir;/assets/manage.js">
+<INLINE><![CDATA[/* vmnetworks - onglet « Réseaux et routeurs » : tableaux de gestion */
+(function () {
+  'use strict';
+  const V = window.VMNet;
+  if (!V) return;
+  const h = V.h;
+  let root = null;
+  const open = new Set();
+
+  function badge(text, cls) { return h('span', { class: 'vmnet-badge ' + (cls || '') }, text); }
+  function stateBadge(on, onText, offText) { return badge(on ? onText : offText, on ? 'vmnet-on' : 'vmnet-off'); }
+  function btn(label, onclick, cls, title) { return h('button', { type: 'button', class: 'vmnet-btn vmnet-sm ' + (cls || ''), onclick, title }, label); }
+
+  function membersOf(st, n) {
+    const vms = [];
+    for (const vm of st.vms) for (const i of vm.ifaces) if (i.target === n.id) vms.push({ vm, i });
+    const cts = [];
+    for (const c of st.containers) for (const l of c.links) if (l.target === n.id) cts.push({ c, l });
+    const rts = [];
+    for (const r of st.routers) for (const l of r.links) if (l.target === n.id) rts.push({ r, l });
+    return { vms, cts, rts };
+  }
+
+  function servicesText(n) {
+    if (n.services_by === 'libvirt') return 'Unraid (' + n.host_ip + ')';
+    if (n.services_by.startsWith('router:')) {
+      const r = (V.state.routers || []).find(x => x.rid === n.services_by.slice(7));
+      return 'Routeur ' + (r ? r.label : n.services_by.slice(7));
+    }
+    return n.mode === 'l2' ? 'aucun (reliez un routeur)' : '—';
+  }
+
+  function networkDetails(st, n) {
+    const m = membersOf(st, n);
+    const rows = [];
+    m.vms.forEach(({ vm, i }) => rows.push(h('tr', null, h('td', null, '🖥 ', vm.name), h('td', { class: 'vmnet-mono' }, i.mac), h('td', { class: 'vmnet-mono' }, i.ip || '—'),
+      h('td', null, vm.state === 'running' ? badge('allumée', 'vmnet-on') : badge('éteinte', 'vmnet-off')),
+      h('td', { class: 'vmnet-right' }, btn('Déconnecter', () => V.act.unlinkVm(vm, i), 'vmnet-danger-text')))));
+    m.cts.forEach(({ c, l }) => rows.push(h('tr', null, h('td', null, '📦 ', c.name), h('td', { class: 'vmnet-muted' }, 'conteneur'), h('td', { class: 'vmnet-mono' }, l.ip || 'auto'),
+      h('td', null, l.connected ? badge('relié', 'vmnet-on') : badge('à rebrancher', 'vmnet-warn')),
+      h('td', { class: 'vmnet-right' }, btn('Déconnecter', () => V.act.unlinkCt(c, l), 'vmnet-danger-text')))));
+    m.rts.forEach(({ r, l }) => rows.push(h('tr', null, h('td', null, '🔀 ', r.label), h('td', { class: 'vmnet-muted' }, 'routeur'), h('td', { class: 'vmnet-mono' }, l.ip),
+      h('td', null, l.services ? badge('DHCP/DNS', 'vmnet-info') : badge('routage', 'vmnet-off')),
+      h('td', { class: 'vmnet-right' }, btn('Déconnecter', () => V.act.unlinkRt(r, l), 'vmnet-danger-text')))));
+    return h('div', { class: 'vmnet-details' },
+      h('div', { class: 'vmnet-kv' },
+        kv('Pont', n.bridge), kv('Passerelle / services', servicesText(n)),
+        kv('Plage DHCP', n.dhcp.enabled ? `${n.dhcp.start} → ${n.dhcp.end}` : (n.dhcp.hosts.length ? 'réservations seules' : 'désactivé')),
+        kv('Domaine DNS', n.dns.domain || '—'), kv('Plage Docker', n.docker_range || '—'),
+        kv('Réservations / baux', `${n.dhcp.hosts.length} / ${n.leases.length}`),
+        n.description ? kv('Description', n.description) : null),
+      h('div', { class: 'vmnet-actions' },
+        n.services_by !== 'none' && n.subnet ? btn('DHCP et IP fixes…', () => V.dlg.reservations(n)) : null,
+        n.services_by !== 'none' && n.subnet ? btn('DNS interne…', () => V.dlg.dns(n)) : null),
+      rows.length
+        ? h('table', { class: 'vmnet-table vmnet-sub' }, h('thead', null, h('tr', null, h('th', null, 'Relié'), h('th', null, 'MAC'), h('th', null, 'IP'), h('th', null, 'État'), h('th'))), h('tbody', null, rows))
+        : h('p', { class: 'vmnet-muted' }, 'Rien n’est relié à ce réseau. Utilisez l’onglet Topologie ou le bouton « Relier » d’une VM.'));
+  }
+
+  function kv(k, v) { return h('div', null, h('span', { class: 'vmnet-k' }, k), h('span', { class: 'vmnet-v' }, v)); }
+
+  function render(st) {
+    if (!root) return;
+    const nets = st.networks || [];
+    const head = h('div', { class: 'vmnet-toolbar' },
+      h('div', { class: 'vmnet-svc' },
+        stateBadge(st.services.libvirt, 'Service VM actif', 'Service VM arrêté'),
+        stateBadge(st.services.docker, 'Docker actif', 'Docker arrêté'),
+        st.uplink && st.uplink.wifi ? badge('Unraid est en Wi-Fi : br0 inutilisable par les VM', 'vmnet-warn') : null),
+      h('div', { class: 'vmnet-grow' }),
+      btn('+ Réseau', () => V.dlg.network(), 'vmnet-primary'),
+      btn('+ Routeur', () => V.dlg.router(), '', st.services.docker ? '' : 'Docker requis'),
+      btn('Réappliquer', () => V.act.reapply(), '', 'Recrée les réseaux Docker et rebranche conteneurs et routeurs'),
+      btn('↻', () => V.refresh(), '', 'Rafraîchir'));
+
+    if (!st.services.libvirt) {
+      root.replaceChildren(head, h('div', { class: 'vmnet-empty' },
+        h('strong', null, 'Le service VM n’est pas démarré.'),
+        h('p', null, 'Activez les VM dans Réglages → Gestionnaire de VM, puis revenez ici.')));
+      return;
+    }
+
+    const netTable = h('table', { class: 'vmnet-table vmnet-main' },
+      h('thead', null, h('tr', null, h('th', null, 'Réseau'), h('th', null, 'Type'), h('th', null, 'Sous-réseau'), h('th', null, 'DHCP'), h('th', null, 'DNS'), h('th', null, 'Relié'), h('th', null, 'État'), h('th'))),
+      h('tbody', null, nets.flatMap(n => {
+        const m = membersOf(st, n);
+        const isOpen = open.has(n.name);
+        const row = h('tr', { class: 'vmnet-clickable' + (isOpen ? ' vmnet-open' : ''), onclick: e => { if (e.target.closest('button')) return; isOpen ? open.delete(n.name) : open.add(n.name); render(V.state); } },
+          h('td', null, h('span', { class: 'vmnet-caret' }, isOpen ? '▾' : '▸'), ' ', h('strong', null, n.name), n.system ? badge('Unraid', 'vmnet-off') : null),
+          h('td', null, h('span', { class: 'vmnet-mode vmnet-mode-' + n.mode }, V.modeLabel(n.mode))),
+          h('td', { class: 'vmnet-mono' }, n.subnet || '—'),
+          h('td', null, n.dhcp.enabled ? 'oui' : (n.dhcp.hosts.length ? 'fixes' : 'non')),
+          h('td', null, n.dns.domain || (n.services_by !== 'none' ? 'oui' : '—')),
+          h('td', null, `${m.vms.length} VM · ${m.cts.length} ct · ${m.rts.length} rt`),
+          h('td', null, stateBadge(n.active, 'actif', 'arrêté'), ' ', n.autostart ? badge('auto', 'vmnet-info') : null),
+          h('td', { class: 'vmnet-right vmnet-nowrap' },
+            n.system ? null : btn('Modifier', () => V.dlg.network(n)),
+            n.active ? (n.system ? null : btn('Arrêter', () => V.act.stopNetwork(n))) : btn('Démarrer', () => V.act.netOp(n, 'start')),
+            n.system ? null : btn('Supprimer', () => V.act.deleteNetwork(n), 'vmnet-danger-text')));
+        return isOpen ? [row, h('tr', { class: 'vmnet-detail-row' }, h('td', { colspan: 8 }, networkDetails(st, n)))] : [row];
+      })));
+
+    const brs = st.bridges || [];
+    const brTable = brs.length ? h('table', { class: 'vmnet-table' },
+      h('thead', null, h('tr', null, h('th', null, 'Pont Unraid'), h('th', null, 'VLAN'), h('th', null, 'Adresse'), h('th', null, 'Câble'), h('th', null, 'VM reliées'))),
+      h('tbody', null, brs.map(b => {
+        const vms = st.vms.filter(vm => vm.ifaces.some(i => i.target === b.id)).map(vm => vm.name);
+        return h('tr', null, h('td', null, h('strong', null, b.name), b.uplink ? badge('sortie Internet', 'vmnet-info') : null),
+          h('td', null, b.vlan !== null ? String(b.vlan) : '—'),
+          h('td', { class: 'vmnet-mono' }, b.ip || '—', b.apipa ? badge('pas de DHCP', 'vmnet-warn') : null),
+          h('td', null, b.link ? badge('branché', 'vmnet-on') : badge('débranché', 'vmnet-warn')),
+          h('td', null, vms.join(', ') || '—'));
+      }))) : h('p', { class: 'vmnet-muted' }, 'Aucun pont Unraid (activez le pontage dans Réglages → Paramètres réseau).');
+
+    const rts = st.routers || [];
+    const rtTable = rts.length ? h('table', { class: 'vmnet-table' },
+      h('thead', null, h('tr', null, h('th', null, 'Routeur'), h('th', null, 'Réseaux reliés'), h('th', null, 'Internet'), h('th', null, 'Entre réseaux'), h('th', null, 'État'), h('th'))),
+      h('tbody', null, rts.map(r => h('tr', null,
+        h('td', null, h('strong', null, r.label), h('span', { class: 'vmnet-muted' }, ' (' + r.rid + ')')),
+        h('td', null, r.links.length ? r.links.map(l => h('div', null, V.targetLabel(l.target), ' ', h('span', { class: 'vmnet-mono vmnet-muted' }, l.ip), l.services ? badge('DHCP/DNS', 'vmnet-info') : null)) : '—'),
+        h('td', null, r.nat ? 'NAT' : 'non'), h('td', null, r.forward ? 'autorisé' : 'bloqué'),
+        h('td', null, stateBadge(r.state === 'running', 'en marche', r.state === 'absent' ? 'absent' : r.state)),
+        h('td', { class: 'vmnet-right vmnet-nowrap' }, btn('Réglages', () => V.dlg.router(r)), btn('Supprimer', () => V.act.deleteRouter(r), 'vmnet-danger-text')))))) :
+      h('p', { class: 'vmnet-muted' }, 'Aucun routeur virtuel. Un routeur relie plusieurs réseaux entre eux et peut fournir DHCP, DNS et Internet aux réseaux « Niveau 2 ».');
+
+    const vmRows = (st.vms || []).map(vm => h('tr', null,
+      h('td', null, h('strong', null, vm.name)),
+      h('td', null, vm.state === 'running' ? badge('allumée', 'vmnet-on') : badge(vm.state === 'shut off' ? 'éteinte' : vm.state, 'vmnet-off')),
+      h('td', null, vm.ifaces.length ? vm.ifaces.map(i => h('div', { class: 'vmnet-iface' },
+        h('span', null, V.targetLabel(i.target || i.source)), ' ', h('span', { class: 'vmnet-mono vmnet-muted' }, i.mac), i.ip ? h('span', { class: 'vmnet-mono' }, ' · ' + i.ip) : null,
+        ' ', h('button', { type: 'button', class: 'vmnet-link-btn vmnet-danger-text', onclick: () => V.act.unlinkVm(vm, i) }, 'retirer'))) : h('span', { class: 'vmnet-muted' }, 'aucune carte réseau')),
+      h('td', { class: 'vmnet-right' }, linkSelect(st, vm.id))));
+    const vmTable = vmRows.length ? h('table', { class: 'vmnet-table' },
+      h('thead', null, h('tr', null, h('th', null, 'VM'), h('th', null, 'État'), h('th', null, 'Cartes réseau'), h('th', null, 'Relier à'))),
+      h('tbody', null, vmRows)) : h('p', { class: 'vmnet-muted' }, 'Aucune VM.');
+
+    const cts = st.containers || [];
+    const linkedCts = cts.filter(c => c.links.length);
+    const ctSel = h('select', { class: 'vmnet-select-sm' }, h('option', { value: '' }, 'Conteneur…'), cts.map(c => h('option', { value: c.id }, c.name)));
+    const ctBox = !st.services.docker ? h('p', { class: 'vmnet-muted' }, 'Docker est arrêté.') : h('div', null,
+      linkedCts.length ? h('table', { class: 'vmnet-table' },
+        h('thead', null, h('tr', null, h('th', null, 'Conteneur'), h('th', null, 'État'), h('th', null, 'Réseaux des VM'))),
+        h('tbody', null, linkedCts.map(c => h('tr', null, h('td', null, h('strong', null, c.name)),
+          h('td', null, c.state === 'running' ? badge('en marche', 'vmnet-on') : badge(c.state, 'vmnet-off')),
+          h('td', null, c.links.map(l => h('div', { class: 'vmnet-iface' }, V.targetLabel(l.target), ' ', h('span', { class: 'vmnet-mono vmnet-muted' }, l.ip || 'auto'),
+            l.connected ? null : badge('à rebrancher', 'vmnet-warn'), ' ',
+            h('button', { type: 'button', class: 'vmnet-link-btn vmnet-danger-text', onclick: () => V.act.unlinkCt(c, l) }, 'retirer')))))))) :
+        h('p', { class: 'vmnet-muted' }, 'Aucun conteneur relié à un réseau de VM.'),
+      cts.length ? h('div', { class: 'vmnet-actions' }, ctSel, ' → ', (() => {
+        const opts = [h('option', { value: '' }, 'Réseau…')];
+        (st.networks || []).filter(n => n.active && n.subnet).forEach(n => opts.push(h('option', { value: n.id }, n.name + ' (' + n.subnet + ')')));
+        (st.bridges || []).forEach(b => opts.push(h('option', { value: b.id }, V.targetLabel(b.id))));
+        const tSel = h('select', { class: 'vmnet-select-sm' }, opts);
+        return h('span', null, tSel, btn('Relier', () => { if (ctSel.value && tSel.value) V.dlg.link(ctSel.value, tSel.value); }));
+      })()) : null);
+
+    root.replaceChildren(head,
+      h('h3', { class: 'vmnet-h3' }, 'Réseaux virtuels'), netTable,
+      h('h3', { class: 'vmnet-h3' }, 'Machines virtuelles'), vmTable,
+      h('h3', { class: 'vmnet-h3' }, 'Conteneurs Docker'), ctBox,
+      h('h3', { class: 'vmnet-h3' }, 'Routeurs virtuels'), rtTable,
+      h('h3', { class: 'vmnet-h3' }, 'Ponts et VLAN d’Unraid'), brTable,
+      h('p', { class: 'vmnet-muted vmnet-small' }, 'Les VLAN se créent dans Réglages → Paramètres réseau (activer les VLAN sur l’interface). Ils apparaissent ici automatiquement et peuvent être reliés aux VM.'));
+  }
+
+  function linkSelect(st, sourceId) {
+    const opts = [h('option', { value: '' }, 'Choisir…')];
+    (st.networks || []).filter(n => n.active).forEach(n => opts.push(h('option', { value: n.id }, n.name + (n.subnet ? ' (' + n.subnet + ')' : ''))));
+    (st.bridges || []).forEach(b => opts.push(h('option', { value: b.id }, V.targetLabel(b.id))));
+    const sel = h('select', { class: 'vmnet-select-sm' }, opts);
+    return h('span', { class: 'vmnet-nowrap' }, sel, btn('Relier', () => { if (sel.value) V.dlg.link(sourceId, sel.value); }));
+  }
+
+  function init() {
+    root = document.getElementById('vmnet-manage');
+    if (!root) return;
+    root.appendChild(h('p', { class: 'vmnet-muted' }, 'Chargement…'));
+    V.on(render);
+  }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
+  else init();
+})();
+]]></INLINE>
+</FILE>
+<FILE Name="&plugdir;/router/Dockerfile">
+<INLINE><![CDATA[FROM alpine:3.20
+RUN apk add --no-cache dnsmasq iptables iproute2
+COPY entrypoint.sh /entrypoint.sh
+RUN chmod 0755 /entrypoint.sh
+LABEL org.opencontainers.image.title="vmnetworks-router" \
+      org.opencontainers.image.description="Routeur virtuel du plugin Unraid vmnetworks (DHCP, DNS, NAT, routage)"
+ENTRYPOINT ["/entrypoint.sh"]
+]]></INLINE>
+</FILE>
+<FILE Name="&plugdir;/router/entrypoint.sh">
+<INLINE><![CDATA[#!/bin/sh
+# Routeur virtuel du plugin vmnetworks.
+# - /config/router.env    : NAT=0|1, FORWARD=0|1, SUBNETS="a/b c/d", MASQ_SUBNETS="...", UPLINK_GW=a.b.c.d
+# - /config/dnsmasq.conf  : DHCP et DNS des réseaux servis par ce routeur
+# Le script surveille la configuration et les interfaces, et réapplique dès que ça change.
+
+CONF=${VMNET_CONF:-/config}
+DNSMASQ_PID=""
+
+# Choix d'iptables (nft ou legacy selon ce que le noyau accepte)
+IPT=iptables
+if ! iptables -t nat -L -n >/dev/null 2>&1; then
+  if command -v iptables-legacy >/dev/null 2>&1; then IPT=iptables-legacy; fi
+fi
+
+# Sortie Internet : réseau Docker « bridge ». Sa passerelle est fournie par le plugin (UPLINK_GW) ;
+# à défaut, on garde la route par défaut trouvée au démarrage.
+START_GW=$(ip -4 route show default | awk '{print $3; exit}')
+
+uplink_dev() {
+  ip -4 route get "$1" 2>/dev/null | awk '{for (i = 1; i < NF; i++) if ($i == "dev") { print $(i + 1); exit }}'
+}
+
+apply_rules() {
+  NAT=0; FORWARD=1; SUBNETS=""; MASQ_SUBNETS=""; UPLINK_GW=""
+  [ -f "$CONF/router.env" ] && . "$CONF/router.env"
+  GW=${UPLINK_GW:-$START_GW}
+  UPLINK_DEV=""
+
+  # Docker peut déplacer la route par défaut quand on ajoute des réseaux : on la remet sur la sortie Internet.
+  if [ -n "$GW" ]; then
+    UPLINK_DEV=$(uplink_dev "$GW")
+    cur=$(ip -4 route show default | awk '{print $3; exit}')
+    if [ -n "$UPLINK_DEV" ] && [ "$cur" != "$GW" ]; then
+      ip route replace default via "$GW" dev "$UPLINK_DEV"
+    fi
+  fi
+  echo "[vmnet-router] sortie Internet : ${UPLINK_DEV:-aucune} via ${GW:-?}"
+
+  $IPT -t nat -F VMNET_NAT 2>/dev/null || { $IPT -t nat -N VMNET_NAT; $IPT -t nat -A POSTROUTING -j VMNET_NAT; }
+  $IPT -F VMNET_FWD 2>/dev/null || { $IPT -N VMNET_FWD; $IPT -I FORWARD 1 -j VMNET_FWD; }
+
+  for s in $SUBNETS; do
+    if [ -n "$UPLINK_DEV" ]; then
+      if [ "$NAT" = "1" ]; then
+        $IPT -t nat -A VMNET_NAT -s "$s" -o "$UPLINK_DEV" -j MASQUERADE
+      else
+        $IPT -A VMNET_FWD -s "$s" -o "$UPLINK_DEV" -j DROP
+      fi
+    fi
+    if [ "$FORWARD" != "1" ]; then
+      for d in $SUBNETS; do
+        [ "$s" != "$d" ] && $IPT -A VMNET_FWD -s "$s" -d "$d" -j DROP
+      done
+    fi
+  done
+
+  # Réseaux dont les machines ont une autre passerelle (réseaux NAT/isolés de libvirt) :
+  # on masque l'adresse source pour que les réponses reviennent par le routeur.
+  if [ "$FORWARD" = "1" ]; then
+    for d in $MASQ_SUBNETS; do
+      $IPT -t nat -A VMNET_NAT -d "$d" ! -s "$d" -j MASQUERADE
+    done
+  fi
+  echo "[vmnet-router] règles appliquées (NAT=$NAT, routage entre réseaux=$FORWARD, réseaux: ${SUBNETS:-aucun})"
+}
+
+stop_dnsmasq() {
+  if [ -n "$DNSMASQ_PID" ]; then
+    kill "$DNSMASQ_PID" 2>/dev/null
+    wait "$DNSMASQ_PID" 2>/dev/null
+    DNSMASQ_PID=""
+  fi
+}
+
+start_dnsmasq() {
+  stop_dnsmasq
+  if [ -s "$CONF/dnsmasq.conf" ]; then
+    dnsmasq --keep-in-foreground --conf-file="$CONF/dnsmasq.conf" --log-facility=- &
+    DNSMASQ_PID=$!
+  fi
+}
+
+signature() {
+  { cat "$CONF"/* 2>/dev/null; ip -4 -o addr show; } | md5sum | cut -d' ' -f1
+}
+
+trap 'stop_dnsmasq; exit 0' TERM INT
+
+LAST=""
+while true; do
+  S=$(signature)
+  if [ "$S" != "$LAST" ]; then
+    apply_rules
+    start_dnsmasq
+    LAST="$S"
+  elif [ -n "$DNSMASQ_PID" ] && ! kill -0 "$DNSMASQ_PID" 2>/dev/null; then
+    echo "[vmnet-router] dnsmasq arrêté, redémarrage"
+    start_dnsmasq
+  fi
+  sleep 5 &
+  wait $!
+done
+]]></INLINE>
+</FILE>
+
+<!-- Finalisation -->
+<FILE Run="/bin/bash">
+<INLINE>
+chmod 0755 &plugdir;/event/started &plugdir;/router/entrypoint.sh
+mkdir -p /var/lib/&name;/routers
+# Réapplique la configuration si l'array tourne déjà (installation à chaud)
+if [ -S /var/run/libvirt/libvirt-sock ] || [ -S /var/run/docker.sock ]; then
+  nohup php &plugdir;/scripts/apply.php 3 >/dev/null 2>&amp;1 &amp;
+fi
+echo ""
+echo "----------------------------------------------------------------"
+echo " &name; &version; installé."
+echo " Ouvrez l'onglet « Réseaux VM » en haut de l'interface Unraid."
+echo "----------------------------------------------------------------"
+echo ""
+</INLINE>
+</FILE>
+
+<!-- Désinstallation : on garde vos réseaux libvirt et la configuration, on retire les routeurs -->
+<FILE Run="/bin/bash" Method="remove">
+<INLINE>
+if command -v docker >/dev/null 2>&amp;1; then
+  ids=$(docker ps -aq --filter label=vmnetworks.router 2>/dev/null)
+  [ -n "$ids" ] &amp;&amp; docker rm -f $ids >/dev/null 2>&amp;1
+fi
+rm -rf &plugdir; /var/lib/&name;
+echo "&name; désinstallé. Vos réseaux virtuels restent définis dans libvirt ; la configuration est conservée dans &cfgdir;."
+</INLINE>
+</FILE>
+
+</PLUGIN>

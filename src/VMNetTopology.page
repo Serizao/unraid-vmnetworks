@@ -1,0 +1,6 @@
+Menu="VMNetworks:1"
+Title="Topologie"
+Tag="sitemap"
+Markdown="false"
+---
+<?php $vmnet_page = 'topology'; include '/usr/local/emhttp/plugins/vmnetworks/include/page.php'; ?>

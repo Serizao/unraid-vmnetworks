@@ -1,0 +1,65 @@
+<?php
+/*
+ * vmnetworks - point d'entrée JSON appelé par l'interface.
+ * Toutes les requêtes sont en POST avec le jeton CSRF d'Unraid.
+ */
+require_once __DIR__ . '/lib.php';
+
+header('Content-Type: application/json; charset=utf-8');
+header('Cache-Control: no-store');
+
+function vmn_reply(array $payload): void {
+  echo json_encode($payload, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+  exit;
+}
+
+if (($_SERVER['REQUEST_METHOD'] ?? 'POST') !== 'POST') vmn_reply(['ok' => false, 'error' => 'POST attendu.']);
+
+// Vérification du jeton CSRF (en plus de celle d'Unraid).
+if (!getenv('VMNET_NO_CSRF')) {
+  $var = @parse_ini_file('/var/local/emhttp/var.ini') ?: [];
+  $token = (string)($var['csrf_token'] ?? '');
+  if ($token === '' || !hash_equals($token, (string)($_POST['csrf_token'] ?? ''))) {
+    vmn_reply(['ok' => false, 'error' => 'Jeton de sécurité invalide : rechargez la page.']);
+  }
+}
+
+$action = (string)($_POST['action'] ?? '');
+$data = json_decode((string)($_POST['data'] ?? '{}'), true);
+if (!is_array($data)) $data = [];
+$s = fn(string $k, string $def = '') => trim((string)($data[$k] ?? $def));
+
+$readOnly = ['state'];
+$lock = in_array($action, $readOnly, true) ? null : vmn_lock();
+
+try {
+  switch ($action) {
+    case 'state':            $res = vmn_state(); break;
+    case 'create_network':   $res = vmn_create_network($data); break;
+    case 'update_network':   $res = vmn_update_network($data); break;
+    case 'delete_network':   $res = vmn_delete_network($s('name')); break;
+    case 'network_op':       $res = vmn_set_network_state($s('name'), $s('op')); break;
+    case 'add_dhcp_host':    $res = vmn_add_dhcp_host($s('net'), $s('mac'), $s('ip'), $s('hostname')); break;
+    case 'del_dhcp_host':    $res = vmn_del_dhcp_host($s('net'), $s('mac')); break;
+    case 'add_dns_host':     $res = vmn_add_dns_host($s('net'), $s('ip'), $s('hostname')); break;
+    case 'del_dns_host':     $res = vmn_del_dns_host($s('net'), $s('ip'), $s('hostname')); break;
+    case 'link_vm':          $res = vmn_link_vm((string)($data['vm'] ?? ''), $s('target'), $s('reserve_ip'), $s('model', 'virtio')); break;
+    case 'unlink_vm':        $res = vmn_unlink_vm((string)($data['vm'] ?? ''), $s('mac')); break;
+    case 'link_container':   $res = vmn_link_container($s('container'), $s('target'), $s('ip')); break;
+    case 'unlink_container': $res = vmn_unlink_container($s('container'), $s('target')); break;
+    case 'create_router':    $res = vmn_create_router($data); break;
+    case 'update_router':    $res = vmn_update_router($data); break;
+    case 'delete_router':    $res = vmn_delete_router($s('id')); break;
+    case 'link_router':      $res = vmn_link_router($s('id'), $s('target'), $s('ip')); break;
+    case 'unlink_router':    $res = vmn_unlink_router($s('id'), $s('target')); break;
+    case 'save_layout':      $res = vmn_save_layout((array)($data['layout'] ?? [])); break;
+    case 'reapply':          $res = ['report' => vmn_reapply()]; break;
+    default:                 throw new VmnError("Action inconnue : $action");
+  }
+  vmn_reply(['ok' => true, 'result' => $res]);
+} catch (VmnError $e) {
+  vmn_reply(['ok' => false, 'error' => $e->getMessage()]);
+} catch (Throwable $e) {
+  vmn_log('erreur interne: ' . $e->getMessage() . ' @' . $e->getFile() . ':' . $e->getLine());
+  vmn_reply(['ok' => false, 'error' => 'Erreur interne : ' . $e->getMessage()]);
+}
