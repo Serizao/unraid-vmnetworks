@@ -24,7 +24,7 @@ Il ajoute un menu **Réseaux VM** avec trois onglets :
 | Docker ↔ VM | Un conteneur peut recevoir une interface dans le réseau d'une VM (IP choisie ou automatique dans une plage réservée). |
 | Routeur virtuel | Un petit conteneur (Alpine + dnsmasq + iptables) relié à plusieurs réseaux. Il route entre ces réseaux, fournit l'accès Internet (NAT) et, sur les réseaux « Niveau 2 », sert de passerelle, de serveur DHCP et de DNS. |
 | Frontends | Un proxy nginx publie une application d'une VM ou d'un conteneur sur un port d'Unraid. Il gère les noms de domaine, les chemins (`/films`, avec ou sans retrait du préfixe), HTTPS (certificat auto-signé), les cibles en HTTPS et le TCP brut (SSH, RDP…). Une zone permet d'ajouter sa propre configuration nginx. |
-| Ports des conteneurs | Ports publiés sur Unraid et ports seulement exposés, dans le schéma et dans les tableaux. Un clic sur un port crée un frontend. |
+| Ports des conteneurs | Ports publiés sur Unraid et ports seulement exposés, dans le schéma et dans les tableaux. Un clic sur un port permet de créer un frontend, ou de retirer et remettre sa publication Docker. |
 | Thème | Clair ou sombre, selon le thème d'Unraid. |
 
 ## Installation
@@ -98,6 +98,28 @@ Exemples :
 - **Certificat HTTPS** : il est auto-signé, donc le navigateur affiche un avertissement la première fois. Il est conservé sur la clé USB.
 - **Configuration avancée** (bouton **nginx avancé…**) : vos propres blocs `server` dans `http { }` ou `stream { }` (UDP compris). Déclarez les ports qu'ils utilisent dans « Ports à publier ».
 
+## Retirer la publication Docker d'un port
+
+Quand une application passe par un frontend, son port publié par Docker (`-p 8096:8096`) n'est souvent plus utile. Il est même gênant si le frontend veut reprendre ce numéro. Le plugin le propose sans l'imposer :
+
+- **À la création d'un frontend** : une case « Retirer la publication Docker de ce port » apparaît quand le port de l'application est publié. Elle est décochée par défaut. Cochée, le frontend peut reprendre le même port, et l'adresse ne change pas pour les utilisateurs.
+- **À la suppression d'un frontend** : le plugin propose de republier le port comme avant. La case est cochée si plus aucun frontend ne sert l'application, décochée sinon.
+- **À la main** : cliquez sur un port (onglet Frontends, ou panneau d'un conteneur dans la Topologie), puis « Retirer la publication Docker » ou « Republier sur … ».
+
+Ce qui se passe :
+
+1. **Le modèle est modifié.** Docker ne sait pas changer les ports d'un conteneur existant. Le plugin retire donc l'entrée du port du modèle Unraid du conteneur (`/boot/config/plugins/dockerMan/templates-user/my-<nom>.xml`). Les formats récent et ancien sont gérés. Le changement reste ainsi en place quand vous modifiez ou mettez à jour le conteneur dans l'onglet Docker.
+2. **Une copie est gardée.** Une sauvegarde du modèle est faite à chaque modification, dans `/boot/config/plugins/vmnetworks/template-backups/`. L'entrée retirée est conservée pour être remise à l'identique.
+3. **Le conteneur est recréé** à partir du modèle, avec les fonctions d'Unraid, comme le bouton « Appliquer », mais sans télécharger de nouvelle image. Cela entraîne quelques secondes d'interruption. Il est ensuite rebranché sur ses réseaux de VM, et les frontends suivent sa nouvelle adresse.
+4. **En cas d'échec**, le modèle d'origine est remis.
+
+Limites :
+
+- Cela ne concerne que les conteneurs créés depuis l'onglet Docker (avec un modèle) et en réseau `bridge` ou personnalisé.
+- Un port ajouté par un « paramètre supplémentaire » (`-p` dans Extra Parameters) doit être retiré à la main dans Docker → Modifier.
+- Si l'auteur du modèle le met à jour, un port retiré peut revenir. Le plugin le signale par une pastille orange « ⚠ », et vous pouvez le retirer à nouveau.
+- Le lien « WebUI » d'Unraid pour ce conteneur peut ne plus fonctionner : passez par le frontend.
+
 ## Comment ça marche
 
 - **Réseaux** : chaque réseau est un réseau libvirt (`virsh net-define`), donc il est aussi visible dans le menu VM d'Unraid. Le plugin ne touche ni à `default` ni à `br0`, sauf pour les réservations et le DNS de `default`.
@@ -140,6 +162,7 @@ Les routeurs et le proxy sont supprimés. Les réseaux libvirt et la configurati
 | Lire le journal d'un routeur | `docker logs vmnet-router-r1` |
 | Lire le journal du proxy des frontends | `docker logs vmnet-proxy` |
 | Voir la configuration nginx en service | `cat /var/lib/vmnetworks/proxy/nginx.conf` |
+| Remettre un modèle de conteneur sauvegardé | `ls /boot/config/plugins/vmnetworks/template-backups/` puis copier le fichier voulu vers `/boot/config/plugins/dockerMan/templates-user/my-<nom>.xml` |
 | Voir les baux DHCP d'un routeur | `docker exec vmnet-router-r1 cat /tmp/dnsmasq.leases` |
 | Tout réappliquer à la main | `php /usr/local/emhttp/plugins/vmnetworks/scripts/apply.php` |
 
@@ -151,7 +174,7 @@ La configuration du plugin est dans `/boot/config/plugins/vmnetworks/config.json
 vmnetworks.plg       le plugin à installer (généré par build.py, ne pas modifier à la main)
 src/                 sources du plugin (pages Unraid, PHP, JS, CSS, routeur)
 build.py             génère vmnetworks.plg (tous les fichiers intégrés)
-tests/run.sh         scénarios de bout en bout (réseaux, routeurs, frontends) avec virsh/docker/ip simulés
+tests/run.sh         scénarios de bout en bout (réseaux, routeurs, frontends, ports Docker) avec virsh/docker/ip simulés
                      et un vrai « nginx -t » pour valider les configurations (apt install nginx libnginx-mod-stream)
 tests/ui/            test de l'interface dans Chrome sans écran (puppeteer-core)
 ```

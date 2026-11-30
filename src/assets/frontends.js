@@ -84,7 +84,7 @@
 
     const cts = st.containers || [];
     const ctTable = cts.length ? h('table', { class: 'vmnet-table' },
-      h('thead', null, h('tr', null, h('th', null, 'Conteneur'), h('th', null, 'État'), h('th', null, 'Réseau'), h('th', null, 'Ports (clic = créer un frontend)'), h('th', null, 'Frontends'), h('th'))),
+      h('thead', null, h('tr', null, h('th', null, 'Conteneur'), h('th', null, 'État'), h('th', null, 'Réseau'), h('th', null, 'Ports (clic = actions)'), h('th', null, 'Frontends'), h('th'))),
       h('tbody', null, cts.map(c => {
         const fr = rules.filter(r => r.target === c.id);
         return h('tr', null,
@@ -112,7 +112,7 @@
     root.replaceChildren(head,
       h('h3', { class: 'vmnet-h3' }, 'Frontends'), table,
       h('h3', { class: 'vmnet-h3' }, 'Conteneurs et ports'),
-      h('p', { class: 'vmnet-muted vmnet-small' }, '« ⇢ Unraid » : port déjà publié par Docker, joignable directement sur ' + p.host_ip + '. Les autres ports ne sont visibles que dans les réseaux du conteneur.'),
+      h('p', { class: 'vmnet-muted vmnet-small' }, '« ⇢ Unraid » : port publié par Docker, joignable directement sur ' + p.host_ip + '. « ⇢ retiré » : publication retirée par le plugin. Les autres ports ne sont visibles que dans les réseaux du conteneur. Cliquez sur un port pour créer un frontend, retirer ou remettre sa publication.'),
       ctTable,
       vmTable ? h('h3', { class: 'vmnet-h3' }, 'Machines virtuelles') : null, vmTable,
       h('h3', { class: 'vmnet-h3' }, 'Comment ça marche'),
@@ -120,7 +120,8 @@
         h('li', null, 'Un conteneur nginx (« vmnet-proxy ») publie les ports choisis sur Unraid et transmet les requêtes à l’application. Il rejoint tout seul les réseaux des VM dont il a besoin.'),
         h('li', null, 'Plusieurs frontends peuvent partager un port s’ils ont des noms de domaine ou des chemins différents. Pour les noms, déclarez-les vers ' + p.host_ip + ' dans le DNS de votre box (ou /etc/hosts).'),
         h('li', null, 'Quand une application change d’adresse (conteneur redémarré, nouveau bail DHCP), la configuration suit dans les 2 minutes. Pour une VM, une IP fixe est plus sûre.'),
-        h('li', null, 'Chaque modification est vérifiée par nginx (« nginx -t ») avant d’être appliquée : en cas d’erreur, l’ancienne configuration reste en service.')));
+        h('li', null, 'Chaque modification est vérifiée par nginx (« nginx -t ») avant d’être appliquée : en cas d’erreur, l’ancienne configuration reste en service.'),
+        h('li', null, 'Retirer la publication Docker d’un port (proposé à la création d’un frontend, ou en cliquant sur le port) recrée le conteneur à partir de son modèle Unraid, sans télécharger d’image. Le modèle est modifié (copie gardée dans /boot/config/plugins/vmnetworks/template-backups) et le port peut être republié à l’identique.')));
   }
 
   function init() {

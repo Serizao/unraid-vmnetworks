@@ -532,7 +532,7 @@
     return list.join(', ');
   };
 
-  /** Pastilles des ports d'un conteneur ; un clic sur un port TCP ouvre la création d'un frontend. */
+  /** Pastilles des ports d'un conteneur ; un clic ouvre les actions du port (frontend, publication Docker). */
   VMNet.portChips = function (c) {
     const hostIp = ((VMNet.state || {}).proxy || {}).host_ip || 'Unraid';
     if (!c.ports || !c.ports.length) {
@@ -540,13 +540,52 @@
     }
     return h('span', { class: 'vmnet-ports' }, c.ports.map(p => {
       const pub = p.host_port !== '';
-      return h('button', {
-        type: 'button', class: 'vmnet-port' + (pub ? ' vmnet-port-pub' : ''), disabled: p.proto !== 'tcp',
-        title: (pub ? `Publié par Docker : ${hostIp}:${p.host_port}` : 'Port interne, non publié sur Unraid') + (p.proto === 'tcp' ? ' — cliquer pour créer un frontend' : ''),
-        onclick: () => VMNet.dlg.frontend(null, { target: 'ct:' + c.name, target_port: p.port })
-      }, String(p.port) + (p.proto !== 'tcp' ? '/' + p.proto : ''),
-        pub ? h('span', { class: 'vmnet-port-host' }, p.host_port === String(p.port) ? ' ⇢ Unraid' : ' ⇢ ' + p.host_port) : null);
+      const cls = 'vmnet-port' + (p.came_back ? ' vmnet-port-back' : pub ? ' vmnet-port-pub' : p.unpublished ? ' vmnet-port-unpub' : '');
+      const title = p.came_back ? `Retiré par le plugin mais publié à nouveau (mise à jour du modèle ?) : ${hostIp}:${p.host_port}`
+        : pub ? `Publié par Docker : ${hostIp}:${p.host_port}`
+        : p.unpublished ? `Publication Docker retirée par le plugin (était ${hostIp}:${p.was})` : 'Port interne, non publié sur Unraid';
+      const tail = p.came_back ? ' ⚠ ' + p.host_port : pub ? (p.host_port === String(p.port) ? ' ⇢ Unraid' : ' ⇢ ' + p.host_port) : p.unpublished ? ' ⇢ retiré' : '';
+      return h('button', { type: 'button', class: cls, title: title + ' — cliquer pour les actions', onclick: () => VMNet.dlg.port(c, p) },
+        String(p.port) + (p.proto !== 'tcp' ? '/' + p.proto : ''), tail ? h('span', { class: 'vmnet-port-host' }, tail) : null);
     }));
+  };
+
+  /** Actions sur un port de conteneur. */
+  VMNet.dlg.port = async function (c, p) {
+    const hostIp = ((VMNet.state || {}).proxy || {}).host_ip || 'Unraid';
+    const label = p.port + '/' + p.proto;
+    const pub = p.host_port !== '';
+    const canEdit = c.template && c.network_mode !== 'host';
+    const lines = [];
+    if (p.came_back) lines.push(h('p', { class: 'vmnet-warn-box' }, `Ce port avait été retiré par le plugin, mais il est de nouveau publié (${hostIp}:${p.host_port}) : le modèle du conteneur a sans doute été mis à jour par son auteur. Vous pouvez le retirer à nouveau.`));
+    else if (pub) lines.push(h('p', { class: 'vmnet-p' }, `Publié par Docker : joignable directement sur `, h('strong', { class: 'vmnet-mono' }, `${hostIp}:${p.host_port}`), '.'));
+    else if (p.unpublished) lines.push(h('p', { class: 'vmnet-p' }, `Publication Docker retirée par le plugin (était `, h('strong', { class: 'vmnet-mono' }, `${hostIp}:${p.was}`), '). Le port reste joignable depuis les réseaux du conteneur et par les frontends.'));
+    else lines.push(h('p', { class: 'vmnet-p' }, 'Port interne : il n’est pas publié sur Unraid. Créez un frontend pour le rendre joignable depuis le réseau local.'));
+    if ((pub || p.unpublished) && !canEdit) lines.push(h('p', { class: 'vmnet-muted vmnet-small' }, c.network_mode === 'host'
+      ? 'Conteneur en réseau hôte : ses ports ne passent pas par Docker.'
+      : 'Ce conteneur n’a pas de modèle Unraid (créé hors de l’onglet Docker) : sa publication ne peut pas être modifiée ici.'));
+    const actions = [{ label: 'Fermer', value: null }];
+    if (p.proto === 'tcp') actions.push({ label: 'Créer un frontend', value: 'frontend', primary: !(pub && canEdit) });
+    if (canEdit && pub) actions.push({ label: p.came_back ? 'Retirer à nouveau' : 'Retirer la publication Docker', value: 'unpublish', primary: true });
+    if (canEdit && p.unpublished && !pub) actions.push({ label: `Republier sur ${p.was}`, value: 'republish', primary: true });
+    const choice = await VMNet.modal({ title: `Port ${label} de « ${c.name} »`, body: h('div', null, ...lines), actions });
+    if (choice === 'frontend') return VMNet.dlg.frontend(null, { target: 'ct:' + c.name, target_port: p.port });
+    if (choice === 'unpublish') return VMNet.act.unpublishPort(c, p);
+    if (choice === 'republish') return VMNet.act.republishPort(c, p);
+    return null;
+  };
+
+  VMNet.act.unpublishPort = async (c, p) => {
+    const hostIp = ((VMNet.state || {}).proxy || {}).host_ip || 'Unraid';
+    if (!await VMNet.confirm('Retirer la publication Docker',
+      `Le port ${p.port} de « ${c.name} » ne sera plus publié sur ${hostIp}:${p.host_port}. Le conteneur est recréé à partir de son modèle Unraid (quelques secondes d’interruption) et le modèle est modifié (une copie est gardée). Vous pourrez republier le port à tout moment.`)) return null;
+    return VMNet.run('unpublish_port', { container: c.name, port: p.port, proto: p.proto }, `Port ${p.port} retiré : « ${c.name} » a été recréé.`);
+  };
+  VMNet.act.republishPort = async (c, p) => {
+    const hostIp = ((VMNet.state || {}).proxy || {}).host_ip || 'Unraid';
+    if (!await VMNet.confirm('Republier le port',
+      `Le port ${p.port} de « ${c.name} » sera de nouveau publié sur ${hostIp}:${p.was}. Le conteneur est recréé à partir de son modèle Unraid (quelques secondes d’interruption).`)) return null;
+    return VMNet.run('republish_port', { container: c.name, port: p.port, proto: p.proto }, `Port ${p.port} republié sur ${p.was}.`);
   };
 
   VMNet.frontendTarget = r => r.target === 'ip' ? r.target_ip : r.target.slice(3);
@@ -591,6 +630,13 @@
       const tcp = c && (c.ports.find(x => x.proto === 'tcp' && x.host_port) || c.ports.find(x => x.proto === 'tcp'));
       return tcp ? String(tcp.port) : '';
     };
+    // Port de l'application publié par Docker (et modifiable : conteneur avec modèle Unraid) ?
+    const pubPort = (t, port) => {
+      const c = ctOf(t);
+      if (!c || !c.template || c.network_mode === 'host') return null;
+      const x = c.ports.find(q => q.proto === 'tcp' && String(q.port) === String(port) && q.host_port !== '');
+      return x ? x.host_port : null;
+    };
     const portsHelp = t => {
       const c = ctOf(t);
       if (c) return c.ports.length ? 'Ports du conteneur : ' + VMNet.portsText(c) + '.' : 'Ce conteneur n’annonce aucun port : indiquez celui de l’application.';
@@ -617,6 +663,9 @@
         { name: 'target', label: 'Application', type: 'select', value: target0, options: targetOpts },
         { name: 'target_ip', label: 'Adresse IP de la cible', value: e ? e.target_ip : '', placeholder: '10.10.10.20', show: v => v.target === 'ip' },
         { name: 'target_port', label: 'Port de l’application', value: tport0, placeholder: '8096', help: portsHelp(target0) },
+        { name: 'unpublish', label: 'Retirer la publication Docker de ce port', type: 'checkbox', value: false,
+          show: v => !!pubPort(v.target, v.target_port),
+          help: 'L’application ne sera plus joignable que par ce frontend, qui peut alors reprendre le même port. Le conteneur est recréé ; vous pourrez republier le port plus tard.' },
         { name: 'type', label: 'Type', type: 'select', value: e ? e.type : 'http', options: [
           { value: 'http', label: 'Site web (HTTP) — noms de domaine, chemins, HTTPS' },
           { value: 'tcp', label: 'TCP brut — SSH, RDP, base de données, serveur de jeu…' }] },
@@ -641,6 +690,18 @@
           lastTarget = v.target;
         }
         if (v.listen !== autoListen) listenTouched = true;
+        const hp = pubPort(v.target, v.target_port);
+        ui.help('unpublish', hp ? `Port publié aujourd’hui sur ${p.host_ip}:${hp}. Coché : le conteneur est recréé sans cette publication et le frontend peut reprendre le port ${hp}. Vous pourrez le republier plus tard.` : '');
+        if (!listenTouched && v.unpublish && hp && v.listen !== hp) {
+          // Même adresse qu'avant pour les utilisateurs : le frontend reprend le port publié.
+          autoListen = hp;
+          ui.set('listen', hp);
+          v.listen = hp;
+        } else if (!listenTouched && !v.unpublish && hp && v.listen === hp) {
+          autoListen = String(suggestListen(st, v.target_port));
+          ui.set('listen', autoListen);
+          v.listen = autoListen;
+        }
         if (!listenTouched && v.target_port !== lastTport) {
           autoListen = String(suggestListen(st, v.target_port));
           ui.set('listen', autoListen);
@@ -658,15 +719,19 @@
         if (v.target === 'ip' && ip2n(v.target_ip) === null) return 'Adresse IP de la cible invalide.';
         if (!/^\d{1,5}$/.test(v.target_port) || +v.target_port < 1 || +v.target_port > 65535) return 'Port de l’application invalide.';
         if (!/^\d{1,5}$/.test(v.listen) || +v.listen < 1 || +v.listen > 65535) return 'Port sur Unraid invalide.';
-        if (v.enabled && (p.busy_ports || []).includes(+v.listen) && !(e && +e.listen === +v.listen))
+        const hp = pubPort(v.target, v.target_port);
+        if (hp && +v.listen === +hp && !v.unpublish)
+          return `Le port ${v.listen} est publié par Docker pour « ${v.target.slice(3)} » : cochez « Retirer la publication Docker » pour que le frontend le reprenne, ou choisissez un autre port.`;
+        if (v.enabled && (p.busy_ports || []).includes(+v.listen) && !(e && +e.listen === +v.listen) && !(v.unpublish && hp && +v.listen === +hp))
           return `Le port ${v.listen} est déjà utilisé sur Unraid` + (+v.listen === 80 || +v.listen === 443 ? ' (interface web)' : '') + '.';
         return '';
       },
       submit: e ? 'Enregistrer' : 'Créer',
       send: v => {
         delete v.preview;
+        if (!pubPort(v.target, v.target_port)) v.unpublish = false;
         return ['save_frontend', { ...v, id: e ? e.id : '' },
-          r => r.state === 'ok' ? `Frontend prêt : ${r.url}` : r.state === 'off' ? 'Frontend enregistré (désactivé).' : `Enregistré, mais la cible est injoignable : ${r.error}`];
+          r => (v.unpublish ? 'Publication Docker retirée. ' : '') + (r.state === 'ok' ? `Frontend prêt : ${r.url}` : r.state === 'off' ? 'Frontend enregistré (désactivé).' : `Enregistré, mais la cible est injoignable : ${r.error}`)];
       }
     });
     return v || null;
@@ -703,8 +768,28 @@
   };
 
   VMNet.act.deleteFrontend = async r => {
-    if (await VMNet.confirm('Supprimer le frontend', `Supprimer « ${r.name} » (${r.url}) ?`, true))
-      return VMNet.run('delete_frontend', { id: r.id }, 'Frontend supprimé.');
+    const st = VMNet.state || {};
+    // Port de l'application dont le plugin a retiré la publication, et qu'aucun autre frontend ne sert ?
+    const c = r.target.startsWith('ct:') ? (st.containers || []).find(x => 'ct:' + x.name === r.target) : null;
+    const port = c && c.ports.find(x => x.proto === 'tcp' && x.port === +r.target_port && x.unpublished && x.host_port === '');
+    const others = ((st.proxy || {}).rules || []).some(o => o.id !== r.id && o.target === r.target && +o.target_port === +r.target_port);
+    if (!port || !c.template) {
+      if (await VMNet.confirm('Supprimer le frontend', `Supprimer « ${r.name} » (${r.url}) ?`, true))
+        return VMNet.run('delete_frontend', { id: r.id }, 'Frontend supprimé.');
+      return null;
+    }
+    return VMNet.form({
+      title: 'Supprimer le frontend',
+      intro: `Supprimer « ${r.name} » (${r.url}) ?`,
+      // Proposé (coché) si plus aucun frontend ne sert ce port de l'application ; sinon proposé décoché.
+      fields: [{ name: 'republish', type: 'checkbox', value: !others,
+        label: `Republier le port ${port.port} de « ${c.name} » sur ${(st.proxy || {}).host_ip}:${port.was}, comme avant`,
+        help: others ? 'D’autres frontends servent encore cette application : la publication Docker n’est pas nécessaire pour eux.'
+          : 'Sinon, l’application reste joignable seulement par ses réseaux (vous pourrez la republier plus tard en cliquant sur son port).' }],
+      submit: 'Supprimer',
+      send: v => ['delete_frontend', { id: r.id, republish: v.republish },
+        res => res.republished ? `Frontend supprimé, port ${port.port} republié sur ${res.republished}.` : 'Frontend supprimé.']
+    });
   };
   VMNet.act.toggleFrontend = r => VMNet.run('save_frontend', { ...r, enabled: !r.enabled }, r.enabled ? 'Frontend désactivé.' : 'Frontend activé.');
   VMNet.act.restartProxy = async () => {

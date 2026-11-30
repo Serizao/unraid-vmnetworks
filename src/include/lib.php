@@ -65,7 +65,7 @@ function vmn_tmpfile(string $content): string {
 /* ------------------------------------------------------------------ */
 
 function vmn_cfg_default(): array {
-  return ['version' => 1, 'layout' => [], 'networks' => [], 'docker_links' => [], 'routers' => [], 'proxy' => vmn_proxy_default()];
+  return ['version' => 1, 'layout' => [], 'networks' => [], 'docker_links' => [], 'routers' => [], 'proxy' => vmn_proxy_default(), 'unpublished' => []];
 }
 
 function vmn_cfg_load(): array {
@@ -74,7 +74,7 @@ function vmn_cfg_load(): array {
     $j = json_decode((string)file_get_contents(VMN_CFG_FILE), true);
     if (is_array($j)) $cfg = array_replace($cfg, $j);
   }
-  foreach (['layout', 'networks', 'docker_links', 'routers', 'proxy'] as $k) {
+  foreach (['layout', 'networks', 'docker_links', 'routers', 'proxy', 'unpublished'] as $k) {
     if (!is_array($cfg[$k] ?? null)) $cfg[$k] = [];
   }
   $cfg['proxy'] = array_replace(vmn_proxy_default(), $cfg['proxy']);
@@ -1511,7 +1511,8 @@ function vmn_state(): array {
     }
     $containers[] = ['id' => 'ct:' . $name, 'name' => $name, 'state' => $c['state'], 'image' => $c['image'],
                      'docker_networks' => array_keys($c['networks']), 'network_mode' => $c['network_mode'],
-                     'ports' => $c['ports'], 'links' => $links];
+                     'ports' => vmn_ports_with_unpublished($name, $c['ports'], $cfg),
+                     'template' => vmn_ct_template($name) !== '', 'links' => $links];
   }
   foreach ($cfg['routers'] as $id => $rt) {
     $c = $cts[VMN_ROUTER_PREFIX . $id] ?? null;
@@ -1609,3 +1610,4 @@ function vmn_reapply(): array {
 }
 
 require_once __DIR__ . '/proxy.php';
+require_once __DIR__ . '/ports.php';

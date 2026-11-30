@@ -2,7 +2,7 @@
 <!DOCTYPE PLUGIN [
 <!ENTITY name      "vmnetworks">
 <!ENTITY author    "vmnetworks">
-<!ENTITY version   "2026.11.30.2">
+<!ENTITY version   "2026.11.30.3">
 <!ENTITY launch    "VMNetworks">
 <!ENTITY pluginURL "https://raw.githubusercontent.com/Serizao/unraid-vmnetworks/main/vmnetworks.plg">
 <!ENTITY plugdir   "/usr/local/emhttp/plugins/&name;">
@@ -18,6 +18,9 @@
 - Ponts et VLAN d'Unraid, liens VM et conteneurs Docker
 - Routeur virtuel (DHCP, DNS, NAT, routage entre réseaux)
 - Vue graphique avec glisser-relier
+
+###2026.11.30.3
+- Ports Docker : retirer la publication d'un port (proposé à la création d'un frontend, ou à la main) et la remettre (proposé à la suppression du frontend, ou à la main)
 
 ###2026.11.30.2
 - Frontends : proxy nginx vers les applications des VM et des conteneurs (par port, nom de domaine ou chemin, HTTP/HTTPS/TCP), configuration nginx avancée
@@ -140,7 +143,7 @@ function vmn_tmpfile(string $content): string {
 /* ------------------------------------------------------------------ */
 
 function vmn_cfg_default(): array {
-  return ['version' => 1, 'layout' => [], 'networks' => [], 'docker_links' => [], 'routers' => [], 'proxy' => vmn_proxy_default()];
+  return ['version' => 1, 'layout' => [], 'networks' => [], 'docker_links' => [], 'routers' => [], 'proxy' => vmn_proxy_default(), 'unpublished' => []];
 }
 
 function vmn_cfg_load(): array {
@@ -149,7 +152,7 @@ function vmn_cfg_load(): array {
     $j = json_decode((string)file_get_contents(VMN_CFG_FILE), true);
     if (is_array($j)) $cfg = array_replace($cfg, $j);
   }
-  foreach (['layout', 'networks', 'docker_links', 'routers', 'proxy'] as $k) {
+  foreach (['layout', 'networks', 'docker_links', 'routers', 'proxy', 'unpublished'] as $k) {
     if (!is_array($cfg[$k] ?? null)) $cfg[$k] = [];
   }
   $cfg['proxy'] = array_replace(vmn_proxy_default(), $cfg['proxy']);
@@ -1586,7 +1589,8 @@ function vmn_state(): array {
     }
     $containers[] = ['id' => 'ct:' . $name, 'name' => $name, 'state' => $c['state'], 'image' => $c['image'],
                      'docker_networks' => array_keys($c['networks']), 'network_mode' => $c['network_mode'],
-                     'ports' => $c['ports'], 'links' => $links];
+                     'ports' => vmn_ports_with_unpublished($name, $c['ports'], $cfg),
+                     'template' => vmn_ct_template($name) !== '', 'links' => $links];
   }
   foreach ($cfg['routers'] as $id => $rt) {
     $c = $cts[VMN_ROUTER_PREFIX . $id] ?? null;
@@ -1684,6 +1688,7 @@ function vmn_reapply(): array {
 }
 
 require_once __DIR__ . '/proxy.php';
+require_once __DIR__ . '/ports.php';
 ]]></INLINE>
 </FILE>
 <FILE Name="&plugdir;/include/api.php">
@@ -1721,6 +1726,11 @@ if (!is_array($data)) $data = [];
 $s = fn(string $k, string $def = '') => trim((string)($data[$k] ?? $def));
 
 $readOnly = ['state', 'proxy_config'];
+
+/** Un conteneur recréé change d'adresse : les frontends suivent tout de suite. */
+function vmn_api_follow(): void {
+  try { vmn_proxy_refresh(); } catch (VmnError $e) { vmn_log('frontends : ' . $e->getMessage()); }
+}
 $lock = in_array($action, $readOnly, true) ? null : vmn_lock();
 
 try {
@@ -1745,7 +1755,9 @@ try {
     case 'unlink_router':    $res = vmn_unlink_router($s('id'), $s('target')); break;
     case 'save_layout':      $res = vmn_save_layout((array)($data['layout'] ?? [])); break;
     case 'save_frontend':    $res = vmn_proxy_save_rule($data); break;
-    case 'delete_frontend':  $res = vmn_proxy_delete_rule($s('id')); break;
+    case 'delete_frontend':  $res = vmn_proxy_delete_rule($s('id'), vmn_bool($data['republish'] ?? false)); vmn_api_follow(); break;
+    case 'unpublish_port':   $res = vmn_unpublish_port($s('container'), (int)$s('port'), $s('proto', 'tcp')); vmn_api_follow(); break;
+    case 'republish_port':   $res = vmn_republish_port($s('container'), (int)$s('port'), $s('proto', 'tcp')); vmn_api_follow(); break;
     case 'proxy_settings':   $res = vmn_proxy_settings($data); break;
     case 'proxy_config':     $res = vmn_proxy_config_text(); break;
     case 'proxy_restart':    $res = vmn_proxy_restart(); break;
@@ -2231,10 +2243,30 @@ function vmn_proxy_save_rule(array $in): array {
   if ($id === '') { $i = 1; while (isset($cfg['proxy']['rules']["f$i"])) $i++; $id = "f$i"; }
   $prev = $cfg['proxy']['rules'][$id] ?? null;
   $busy = vmn_proxy_busy_ports($col);
-  // Un port déjà servi par ce frontend n'est pas « pris ».
+  // Option : retirer la publication Docker du port de l'application (le frontend peut alors reprendre ce port).
+  $unpub = null;
+  if (vmn_bool($in['unpublish'] ?? false) && str_starts_with((string)($in['target'] ?? ''), 'ct:')) {
+    $ctName = substr((string)$in['target'], 3);
+    $tp = (int)($in['target_port'] ?? 0);
+    foreach ($col['cts'][$ctName]['ports'] ?? [] as $p) {
+      if ($p['port'] === $tp && $p['proto'] === 'tcp' && $p['host_port'] !== '') $unpub = [$ctName, $tp, (int)$p['host_port']];
+    }
+    if (!$unpub) throw new VmnError("Le port $tp de « $ctName » n’est pas publié par Docker.");
+    $busy = array_values(array_diff($busy, [$unpub[2]]));
+  }
   $rule = vmn_proxy_normalize($in, $cfg, $id, $busy);
+  if ($unpub) {
+    vmn_unpublish_port($unpub[0], $unpub[1], 'tcp');
+    $cfg = vmn_cfg_load();
+    $col = vmn_collect($cfg);
+  }
   $cfg['proxy']['rules'][$id] = $rule;
-  $res = vmn_proxy_apply($cfg, $col);
+  try {
+    $res = vmn_proxy_apply($cfg, $col);
+  } catch (VmnError $e) {
+    if ($unpub) { try { vmn_republish_port($unpub[0], $unpub[1], 'tcp'); } catch (VmnError $e2) {} }
+    throw $e;
+  }
   vmn_cfg_save($cfg);
   $st = $res['status'][$id] ?? ['state' => 'off', 'error' => ''];
   vmn_log("frontend " . ($prev ? 'modifié' : 'créé') . ": {$rule['name']} (:{$rule['listen']})");
@@ -2242,13 +2274,23 @@ function vmn_proxy_save_rule(array $in): array {
           'state' => $st['state'], 'error' => $st['error']];
 }
 
-function vmn_proxy_delete_rule(string $id): array {
+function vmn_proxy_delete_rule(string $id, bool $republish = false): array {
   $cfg = vmn_cfg_load();
-  if (!isset($cfg['proxy']['rules'][$id])) throw new VmnError("Frontend introuvable.");
+  $r = $cfg['proxy']['rules'][$id] ?? null;
+  if (!$r) throw new VmnError("Frontend introuvable.");
   unset($cfg['proxy']['rules'][$id]);
   vmn_proxy_apply($cfg);
   vmn_cfg_save($cfg);
-  return ['id' => $id];
+  $res = ['id' => $id, 'republished' => false];
+  // Option : remettre la publication Docker retirée pour ce frontend (le port d'Unraid est libre maintenant).
+  if ($republish && str_starts_with($r['target'], 'ct:')) {
+    $ct = substr($r['target'], 3);
+    if (isset($cfg['unpublished'][$ct][vmn_port_key((int)$r['target_port'], 'tcp')])) {
+      $rp = vmn_republish_port($ct, (int)$r['target_port'], 'tcp');
+      $res['republished'] = $rp['host_port'];
+    }
+  }
+  return $res;
 }
 
 function vmn_proxy_settings(array $in): array {
@@ -2328,6 +2370,229 @@ function vmn_proxy_state(array $cfg, array $col, array $uplink): array {
 }
 ]]></INLINE>
 </FILE>
+<FILE Name="&plugdir;/include/ports.php">
+<INLINE><![CDATA[<?php
+/*
+ * vmnetworks - publication Docker des ports d'un conteneur (« -p hôte:conteneur »).
+ *
+ * Retirer la publication d'un port demande de recréer le conteneur. Pour que ce soit durable,
+ * on modifie aussi le modèle Unraid du conteneur (dockerMan, templates-user) : l'entrée
+ * <Config Type="Port"> est retirée et gardée dans la configuration du plugin, ce qui permet
+ * de la remettre à l'identique (« republier »). Une copie du modèle est sauvegardée avant chaque
+ * modification. Le conteneur est recréé à partir du modèle, comme le fait Unraid, sans
+ * télécharger de nouvelle image.
+ */
+
+define('VMN_DOCKERMAN_TEMPLATES', getenv('VMNET_DOCKERMAN_TEMPLATES') ?: '/boot/config/plugins/dockerMan/templates-user');
+
+/** Modèles Unraid des conteneurs : nom du conteneur => fichier. */
+function vmn_ct_templates(): array {
+  static $map = null;
+  if ($map !== null) return $map;
+  $map = [];
+  foreach (glob(VMN_DOCKERMAN_TEMPLATES . '/*.xml') ?: [] as $f) {
+    $prev = libxml_use_internal_errors(true);
+    $x = @simplexml_load_file($f);
+    libxml_use_internal_errors($prev);
+    if (!$x) continue;
+    $name = trim((string)$x->Name);
+    // Le fichier « my-<nom>.xml » l'emporte, comme dans Unraid.
+    if ($name !== '' && (!isset($map[$name]) || basename($f) === "my-$name.xml")) $map[$name] = $f;
+  }
+  return $map;
+}
+
+function vmn_ct_template(string $ct): string {
+  return vmn_ct_templates()[$ct] ?? '';
+}
+
+function vmn_port_key(int $port, string $proto): string { return $port . '/' . $proto; }
+
+/** Ouvre un modèle en gardant sa mise en forme. */
+function vmn_tpl_load(string $file): DOMDocument {
+  $d = new DOMDocument();
+  $d->preserveWhiteSpace = true;
+  $d->formatOutput = false;
+  $prev = libxml_use_internal_errors(true);
+  $ok = $d->load($file);
+  libxml_use_internal_errors($prev);
+  if (!$ok || !$d->documentElement) throw new VmnError("Modèle Unraid illisible : " . basename($file));
+  return $d;
+}
+
+/** Entrées du modèle qui publient ce port (format actuel <Config> et ancien <Networking><Publish>). */
+function vmn_tpl_port_nodes(DOMDocument $d, int $port, string $proto): array {
+  $xp = new DOMXPath($d);
+  $nodes = [];
+  foreach ($xp->query('/Container/Config[translate(@Type,"PORT","port")="port"]') as $n) {
+    $mode = strtolower($n->getAttribute('Mode') ?: 'tcp');
+    if ((int)$n->getAttribute('Target') === $port && $mode === $proto) $nodes[] = $n;
+  }
+  if ($d->documentElement->getAttribute('version') !== '2') {
+    foreach ($xp->query('/Container/Networking/Publish/Port') as $n) {
+      $cp = (int)trim((string)$xp->evaluate('string(ContainerPort)', $n));
+      $pr = strtolower(trim((string)$xp->evaluate('string(Protocol)', $n)) ?: 'tcp');
+      if ($cp === $port && $pr === $proto) $nodes[] = $n;
+    }
+  }
+  return $nodes;
+}
+
+function vmn_tpl_backup(string $file): void {
+  $dir = VMN_CFG_DIR . '/template-backups';
+  if (!is_dir($dir)) @mkdir($dir, 0755, true);
+  @copy($file, $dir . '/' . basename($file) . '.' . date('Ymd-His'));
+  // On garde les 20 dernières copies de chaque modèle.
+  $old = glob($dir . '/' . basename($file) . '.*') ?: [];
+  sort($old);
+  foreach (array_slice($old, 0, max(0, count($old) - 20)) as $f) @unlink($f);
+}
+
+/**
+ * Recrée un conteneur depuis son modèle Unraid (sans télécharger d'image), puis le rebranche
+ * sur les réseaux des VM auxquels le plugin l'avait relié.
+ */
+function vmn_ct_recreate(string $ct): void {
+  $cmd = getenv('VMNET_RECREATE_CMD');
+  $argv = $cmd ? array_merge(preg_split('/\s+/', trim($cmd)), [$ct]) : ['php', VMN_PLUGIN_DIR . '/scripts/recreate.php', $ct];
+  $out = vmn_run(array_merge(['timeout', '300'], $argv), $rc);
+  if ($rc !== 0) {
+    $msg = trim(implode(' ', array_slice(explode("\n", trim($out)), -3)));
+    throw new VmnError("Recréation du conteneur « $ct » impossible : " . ($msg ?: "code $rc"));
+  }
+  vmn_ct_relink($ct);
+}
+
+/** Échec de recréation : on remet le modèle d'origine, et on recrée le conteneur s'il a disparu. */
+function vmn_ct_restore(string $ct, string $file, string $orig): void {
+  file_put_contents($file, $orig);
+  if (!isset(vmn_containers()[$ct])) {
+    try { vmn_ct_recreate($ct); } catch (VmnError $e) { vmn_log("restauration de $ct impossible : " . $e->getMessage()); }
+  }
+}
+
+/** Rebranche un conteneur recréé sur les réseaux des VM (avec les mêmes adresses). */
+function vmn_ct_relink(string $ct): void {
+  $cfg = vmn_cfg_load();
+  $cur = vmn_containers()[$ct] ?? null;
+  if (!$cur) return;
+  foreach ($cfg['docker_links'] as $target => $members) {
+    if (!array_key_exists($ct, $members)) continue;
+    $dn = str_starts_with($target, 'br:') ? substr($target, 3) : VMN_DOCKER_PREFIX . substr($target, 4);
+    if (isset($cur['networks'][$dn])) continue;
+    $ip = (string)$members[$ct];
+    vmn_run(array_merge(['docker', 'network', 'connect'], $ip !== '' ? ['--ip', $ip] : [], [$dn, $ct]));
+  }
+}
+
+/** Retire la publication Docker d'un port (modèle Unraid + recréation). */
+function vmn_unpublish_port(string $ct, int $port, string $proto = 'tcp', bool $recreate = true): array {
+  $ct = vmn_valid_container_name($ct);
+  $proto = in_array($proto, ['tcp', 'udp', 'sctp'], true) ? $proto : 'tcp';
+  $c = vmn_containers()[$ct] ?? null;
+  if (!$c) throw new VmnError("Conteneur introuvable : $ct");
+  if ($c['router'] !== '' || $c['proxy']) throw new VmnError("Ce conteneur est géré par le plugin.");
+  if ($c['network_mode'] === 'host') throw new VmnError("« $ct » utilise le réseau de l’hôte : ses ports ne sont pas publiés par Docker, il n’y a rien à retirer.");
+  $p = null;
+  foreach ($c['ports'] as $x) if ($x['port'] === $port && $x['proto'] === $proto) $p = $x;
+  if (!$p || $p['host_port'] === '') throw new VmnError("Le port $port/$proto de « $ct » n’est pas publié sur Unraid.");
+  $file = vmn_ct_template($ct);
+  if ($file === '') throw new VmnError("« $ct » n’a pas de modèle Unraid (créé hors de l’onglet Docker) : ses ports ne peuvent pas être modifiés ici.");
+
+  $d = vmn_tpl_load($file);
+  $nodes = vmn_tpl_port_nodes($d, $port, $proto);
+  if (!$nodes) throw new VmnError("Le port $port/$proto n’apparaît pas dans le modèle de « $ct » (ajouté par un paramètre supplémentaire ?) : retirez-le dans Docker → Modifier.");
+  $saved = [];
+  foreach ($nodes as $n) {
+    $saved[] = ['kind' => $n->nodeName, 'xml' => $d->saveXML($n)];
+    // Retire aussi le retour à la ligne qui précède, pour garder un fichier propre.
+    $prevNode = $n->previousSibling;
+    if ($prevNode && $prevNode->nodeType === XML_TEXT_NODE && trim($prevNode->nodeValue) === '') $prevNode->parentNode->removeChild($prevNode);
+    $n->parentNode->removeChild($n);
+  }
+  vmn_tpl_backup($file);
+  $cfg = vmn_cfg_load();
+  $cfg['unpublished'][$ct][vmn_port_key($port, $proto)] = ['host_port' => $p['host_port'], 'nodes' => $saved, 'template' => basename($file), 'when' => time()];
+  $orig = file_get_contents($file);
+  file_put_contents($file, $d->saveXML());
+  if ($recreate) {
+    try { vmn_ct_recreate($ct); }
+    catch (VmnError $e) { vmn_ct_restore($ct, $file, $orig); throw $e; }
+  }
+  vmn_cfg_save($cfg);
+  vmn_log("port $port/$proto de $ct dépublié (était :{$p['host_port']})");
+  return ['container' => $ct, 'port' => $port, 'proto' => $proto, 'was' => $p['host_port']];
+}
+
+/** Remet la publication Docker d'un port retiré par le plugin. */
+function vmn_republish_port(string $ct, int $port, string $proto = 'tcp'): array {
+  $ct = vmn_valid_container_name($ct);
+  $key = vmn_port_key($port, $proto);
+  $cfg = vmn_cfg_load();
+  $u = $cfg['unpublished'][$ct][$key] ?? null;
+  if (!$u) throw new VmnError("Le port $key de « $ct » n’a pas été retiré par le plugin.");
+  $file = vmn_ct_template($ct);
+  if ($file === '') throw new VmnError("Le modèle Unraid de « $ct » est introuvable.");
+  // Le port d'Unraid doit être libre (un frontend a pu le reprendre).
+  $hp = (int)$u['host_port'];
+  foreach ($cfg['proxy']['rules'] as $r) {
+    if (!empty($r['enabled']) && (int)$r['listen'] === $hp && $proto === 'tcp')
+      throw new VmnError("Le port $hp d’Unraid est utilisé par le frontend « {$r['name']} » : supprimez-le ou changez son port d’abord.");
+  }
+  if ($proto === 'tcp' && in_array($hp, vmn_host_listen_ports(), true)) {
+    $own = array_filter(vmn_containers()[$ct]['ports'] ?? [], fn($x) => (int)$x['host_port'] === $hp);
+    if (!$own) throw new VmnError("Le port $hp est déjà utilisé sur Unraid.");
+  }
+  $d = vmn_tpl_load($file);
+  if (!vmn_tpl_port_nodes($d, $port, $proto)) {
+    $root = $d->documentElement;
+    foreach ($u['nodes'] as $n) {
+      $frag = $d->createDocumentFragment();
+      if (!@$frag->appendXML($n['xml'])) continue;
+      if ($n['kind'] === 'Port') {
+        $xp = new DOMXPath($d);
+        $pub = $xp->query('/Container/Networking/Publish')->item(0);
+        if (!$pub) continue;
+        $pub->appendChild($frag);
+      } else {
+        $root->appendChild($d->createTextNode("  "));
+        $root->appendChild($frag);
+        $root->appendChild($d->createTextNode("\n"));
+      }
+    }
+  }
+  vmn_tpl_backup($file);
+  $orig = file_get_contents($file);
+  file_put_contents($file, $d->saveXML());
+  try { vmn_ct_recreate($ct); }
+  catch (VmnError $e) { vmn_ct_restore($ct, $file, $orig); throw $e; }
+  unset($cfg['unpublished'][$ct][$key]);
+  if (empty($cfg['unpublished'][$ct])) unset($cfg['unpublished'][$ct]);
+  vmn_cfg_save($cfg);
+  vmn_log("port $key de $ct republié (:{$u['host_port']})");
+  return ['container' => $ct, 'port' => $port, 'proto' => $proto, 'host_port' => $u['host_port']];
+}
+
+/** Ajoute aux ports d'un conteneur ceux que le plugin a dépubliés (pour l'affichage). */
+function vmn_ports_with_unpublished(string $ct, array $ports, array $cfg): array {
+  $u = $cfg['unpublished'][$ct] ?? [];
+  foreach ($ports as &$p) {
+    $key = vmn_port_key($p['port'], $p['proto']);
+    $p['unpublished'] = isset($u[$key]);
+    $p['was'] = $u[$key]['host_port'] ?? '';
+    // Port retiré par le plugin mais revenu (mise à jour du modèle par son auteur, modification dans Docker…)
+    $p['came_back'] = isset($u[$key]) && $p['host_port'] !== '';
+    unset($u[$key]);
+  }
+  unset($p);
+  foreach ($u as $key => $info) {
+    [$port, $proto] = explode('/', $key) + [1 => 'tcp'];
+    $ports[] = ['port' => (int)$port, 'proto' => $proto, 'host_port' => '', 'unpublished' => true, 'was' => $info['host_port'], 'came_back' => false];
+  }
+  return $ports;
+}
+]]></INLINE>
+</FILE>
 <FILE Name="&plugdir;/scripts/apply.php">
 <INLINE><![CDATA[<?php
 /*
@@ -2368,6 +2633,60 @@ try {
 } catch (Throwable $e) {
   vmn_log('rafraîchissement du proxy : ' . $e->getMessage());
 }
+]]></INLINE>
+</FILE>
+<FILE Name="&plugdir;/scripts/recreate.php">
+<INLINE><![CDATA[<?php
+/*
+ * vmnetworks - recrée un conteneur à partir de son modèle Unraid (dockerMan), comme le bouton
+ * « Appliquer » de l'onglet Docker, mais sans télécharger de nouvelle image.
+ * Usage : php recreate.php <nom du conteneur>
+ * Utilise les fonctions d'Unraid (xmlToCommand, connectExtraNetworks) pour rester identique.
+ */
+$name = (string)($argv[1] ?? '');
+if ($name === '') { fwrite(STDERR, "nom du conteneur manquant\n"); exit(2); }
+
+$docroot = '/usr/local/emhttp';
+$dm = "$docroot/plugins/dynamix.docker.manager";
+foreach (["$docroot/webGui/include/Wrappers.php", "$dm/include/DockerClient.php"] as $f) {
+  if (!is_file($f)) { fwrite(STDERR, "fichier d'Unraid introuvable : $f\n"); exit(3); }
+}
+require_once "$docroot/webGui/include/Wrappers.php";
+if (function_exists('parse_plugin_cfg')) extract(parse_plugin_cfg('dynamix', true));
+$_SERVER['REQUEST_URI'] = $_SERVER['REQUEST_URI'] ?? '';
+require_once "$dm/include/DockerClient.php";
+
+$var = parse_ini_file('/var/local/emhttp/var.ini');
+$DockerClient = new DockerClient();
+$DockerTemplates = new DockerTemplates();
+$custom = DockerUtil::custom();
+$subnet = DockerUtil::network($custom);
+$cpus = method_exists('DockerUtil', 'cpus') ? DockerUtil::cpus() : null;
+$driver = DockerUtil::driver();
+
+if (!function_exists('xmlToCommand')) { fwrite(STDERR, "version d'Unraid non prise en charge (xmlToCommand absent)\n"); exit(3); }
+$tmpl = $DockerTemplates->getUserTemplate($name);
+if (!$tmpl) { fwrite(STDERR, "modèle Unraid introuvable pour $name\n"); exit(4); }
+$xml = file_get_contents($tmpl);
+[$cmd, $Name, $Repository] = xmlToCommand($tmpl);
+if ($Name !== $name) { fwrite(STDERR, "le modèle ne correspond pas au conteneur ($Name)\n"); exit(4); }
+
+$info = $DockerClient->getContainerDetails($Name);
+$running = !empty($info['State']['Running']);
+if ($running) $DockerClient->stopContainer($Name);
+$r = $DockerClient->removeContainer($Name);
+if ($r !== true && !empty($info)) { fwrite(STDERR, "suppression impossible : $r\n"); exit(5); }
+if ($running) $cmd = str_replace('/docker create ', '/docker run -d ', $cmd);
+
+exec("$cmd 2>&1", $out, $rc);
+if ($rc !== 0) {
+  fwrite(STDERR, "création impossible : " . implode(' ', array_slice($out, -3)) . "\n");
+  exit(6);
+}
+if (function_exists('connectExtraNetworks') && function_exists('getXmlVal')) {
+  connectExtraNetworks($Name, getXmlVal($xml, 'ExtraNetworks'), getXmlVal($xml, 'Network'));
+}
+echo json_encode(['ok' => true, 'name' => $Name, 'running' => $running]), "\n";
 ]]></INLINE>
 </FILE>
 <FILE Name="&plugdir;/event/started">
@@ -2549,9 +2868,12 @@ exit 0
   border: 1px solid var(--vn-border); background: var(--vn-soft); color: var(--vn-fg); box-shadow: none;
 }
 .vmnet .vmnet-port:hover:not([disabled]), .vmnet-overlay .vmnet-port:hover:not([disabled]) { border-color: var(--vn-px); color: var(--vn-px); }
-.vmnet .vmnet-port[disabled], .vmnet-overlay .vmnet-port[disabled] { cursor: default; opacity: 0.6; }
 .vmnet .vmnet-port-pub, .vmnet-overlay .vmnet-port-pub { border-color: rgba(47, 168, 79, 0.45); background: rgba(47, 168, 79, 0.1); }
 .vmnet-port-host { color: var(--vn-ok); }
+.vmnet .vmnet-port-unpub, .vmnet-overlay .vmnet-port-unpub { border-style: dashed; }
+.vmnet .vmnet-port-unpub .vmnet-port-host, .vmnet-overlay .vmnet-port-unpub .vmnet-port-host { color: var(--vn-muted); }
+.vmnet .vmnet-port-back, .vmnet-overlay .vmnet-port-back { border-color: rgba(227, 155, 27, 0.6); background: rgba(227, 155, 27, 0.12); }
+.vmnet .vmnet-port-back .vmnet-port-host, .vmnet-overlay .vmnet-port-back .vmnet-port-host { color: var(--vn-warn); }
 .vmnet-pblock { display: flex; gap: 8px; align-items: baseline; padding: 4px 0; font-size: 12px; border-bottom: 1px dashed var(--vn-border); }
 .vmnet-plabel { color: var(--vn-muted); }
 .vmnet a.vmnet-a, .vmnet-overlay a.vmnet-a { color: var(--vn-px); text-decoration: none; word-break: break-all; }
@@ -3129,7 +3451,7 @@ exit 0
     return list.join(', ');
   };
 
-  /** Pastilles des ports d'un conteneur ; un clic sur un port TCP ouvre la création d'un frontend. */
+  /** Pastilles des ports d'un conteneur ; un clic ouvre les actions du port (frontend, publication Docker). */
   VMNet.portChips = function (c) {
     const hostIp = ((VMNet.state || {}).proxy || {}).host_ip || 'Unraid';
     if (!c.ports || !c.ports.length) {
@@ -3137,13 +3459,52 @@ exit 0
     }
     return h('span', { class: 'vmnet-ports' }, c.ports.map(p => {
       const pub = p.host_port !== '';
-      return h('button', {
-        type: 'button', class: 'vmnet-port' + (pub ? ' vmnet-port-pub' : ''), disabled: p.proto !== 'tcp',
-        title: (pub ? `Publié par Docker : ${hostIp}:${p.host_port}` : 'Port interne, non publié sur Unraid') + (p.proto === 'tcp' ? ' — cliquer pour créer un frontend' : ''),
-        onclick: () => VMNet.dlg.frontend(null, { target: 'ct:' + c.name, target_port: p.port })
-      }, String(p.port) + (p.proto !== 'tcp' ? '/' + p.proto : ''),
-        pub ? h('span', { class: 'vmnet-port-host' }, p.host_port === String(p.port) ? ' ⇢ Unraid' : ' ⇢ ' + p.host_port) : null);
+      const cls = 'vmnet-port' + (p.came_back ? ' vmnet-port-back' : pub ? ' vmnet-port-pub' : p.unpublished ? ' vmnet-port-unpub' : '');
+      const title = p.came_back ? `Retiré par le plugin mais publié à nouveau (mise à jour du modèle ?) : ${hostIp}:${p.host_port}`
+        : pub ? `Publié par Docker : ${hostIp}:${p.host_port}`
+        : p.unpublished ? `Publication Docker retirée par le plugin (était ${hostIp}:${p.was})` : 'Port interne, non publié sur Unraid';
+      const tail = p.came_back ? ' ⚠ ' + p.host_port : pub ? (p.host_port === String(p.port) ? ' ⇢ Unraid' : ' ⇢ ' + p.host_port) : p.unpublished ? ' ⇢ retiré' : '';
+      return h('button', { type: 'button', class: cls, title: title + ' — cliquer pour les actions', onclick: () => VMNet.dlg.port(c, p) },
+        String(p.port) + (p.proto !== 'tcp' ? '/' + p.proto : ''), tail ? h('span', { class: 'vmnet-port-host' }, tail) : null);
     }));
+  };
+
+  /** Actions sur un port de conteneur. */
+  VMNet.dlg.port = async function (c, p) {
+    const hostIp = ((VMNet.state || {}).proxy || {}).host_ip || 'Unraid';
+    const label = p.port + '/' + p.proto;
+    const pub = p.host_port !== '';
+    const canEdit = c.template && c.network_mode !== 'host';
+    const lines = [];
+    if (p.came_back) lines.push(h('p', { class: 'vmnet-warn-box' }, `Ce port avait été retiré par le plugin, mais il est de nouveau publié (${hostIp}:${p.host_port}) : le modèle du conteneur a sans doute été mis à jour par son auteur. Vous pouvez le retirer à nouveau.`));
+    else if (pub) lines.push(h('p', { class: 'vmnet-p' }, `Publié par Docker : joignable directement sur `, h('strong', { class: 'vmnet-mono' }, `${hostIp}:${p.host_port}`), '.'));
+    else if (p.unpublished) lines.push(h('p', { class: 'vmnet-p' }, `Publication Docker retirée par le plugin (était `, h('strong', { class: 'vmnet-mono' }, `${hostIp}:${p.was}`), '). Le port reste joignable depuis les réseaux du conteneur et par les frontends.'));
+    else lines.push(h('p', { class: 'vmnet-p' }, 'Port interne : il n’est pas publié sur Unraid. Créez un frontend pour le rendre joignable depuis le réseau local.'));
+    if ((pub || p.unpublished) && !canEdit) lines.push(h('p', { class: 'vmnet-muted vmnet-small' }, c.network_mode === 'host'
+      ? 'Conteneur en réseau hôte : ses ports ne passent pas par Docker.'
+      : 'Ce conteneur n’a pas de modèle Unraid (créé hors de l’onglet Docker) : sa publication ne peut pas être modifiée ici.'));
+    const actions = [{ label: 'Fermer', value: null }];
+    if (p.proto === 'tcp') actions.push({ label: 'Créer un frontend', value: 'frontend', primary: !(pub && canEdit) });
+    if (canEdit && pub) actions.push({ label: p.came_back ? 'Retirer à nouveau' : 'Retirer la publication Docker', value: 'unpublish', primary: true });
+    if (canEdit && p.unpublished && !pub) actions.push({ label: `Republier sur ${p.was}`, value: 'republish', primary: true });
+    const choice = await VMNet.modal({ title: `Port ${label} de « ${c.name} »`, body: h('div', null, ...lines), actions });
+    if (choice === 'frontend') return VMNet.dlg.frontend(null, { target: 'ct:' + c.name, target_port: p.port });
+    if (choice === 'unpublish') return VMNet.act.unpublishPort(c, p);
+    if (choice === 'republish') return VMNet.act.republishPort(c, p);
+    return null;
+  };
+
+  VMNet.act.unpublishPort = async (c, p) => {
+    const hostIp = ((VMNet.state || {}).proxy || {}).host_ip || 'Unraid';
+    if (!await VMNet.confirm('Retirer la publication Docker',
+      `Le port ${p.port} de « ${c.name} » ne sera plus publié sur ${hostIp}:${p.host_port}. Le conteneur est recréé à partir de son modèle Unraid (quelques secondes d’interruption) et le modèle est modifié (une copie est gardée). Vous pourrez republier le port à tout moment.`)) return null;
+    return VMNet.run('unpublish_port', { container: c.name, port: p.port, proto: p.proto }, `Port ${p.port} retiré : « ${c.name} » a été recréé.`);
+  };
+  VMNet.act.republishPort = async (c, p) => {
+    const hostIp = ((VMNet.state || {}).proxy || {}).host_ip || 'Unraid';
+    if (!await VMNet.confirm('Republier le port',
+      `Le port ${p.port} de « ${c.name} » sera de nouveau publié sur ${hostIp}:${p.was}. Le conteneur est recréé à partir de son modèle Unraid (quelques secondes d’interruption).`)) return null;
+    return VMNet.run('republish_port', { container: c.name, port: p.port, proto: p.proto }, `Port ${p.port} republié sur ${p.was}.`);
   };
 
   VMNet.frontendTarget = r => r.target === 'ip' ? r.target_ip : r.target.slice(3);
@@ -3188,6 +3549,13 @@ exit 0
       const tcp = c && (c.ports.find(x => x.proto === 'tcp' && x.host_port) || c.ports.find(x => x.proto === 'tcp'));
       return tcp ? String(tcp.port) : '';
     };
+    // Port de l'application publié par Docker (et modifiable : conteneur avec modèle Unraid) ?
+    const pubPort = (t, port) => {
+      const c = ctOf(t);
+      if (!c || !c.template || c.network_mode === 'host') return null;
+      const x = c.ports.find(q => q.proto === 'tcp' && String(q.port) === String(port) && q.host_port !== '');
+      return x ? x.host_port : null;
+    };
     const portsHelp = t => {
       const c = ctOf(t);
       if (c) return c.ports.length ? 'Ports du conteneur : ' + VMNet.portsText(c) + '.' : 'Ce conteneur n’annonce aucun port : indiquez celui de l’application.';
@@ -3214,6 +3582,9 @@ exit 0
         { name: 'target', label: 'Application', type: 'select', value: target0, options: targetOpts },
         { name: 'target_ip', label: 'Adresse IP de la cible', value: e ? e.target_ip : '', placeholder: '10.10.10.20', show: v => v.target === 'ip' },
         { name: 'target_port', label: 'Port de l’application', value: tport0, placeholder: '8096', help: portsHelp(target0) },
+        { name: 'unpublish', label: 'Retirer la publication Docker de ce port', type: 'checkbox', value: false,
+          show: v => !!pubPort(v.target, v.target_port),
+          help: 'L’application ne sera plus joignable que par ce frontend, qui peut alors reprendre le même port. Le conteneur est recréé ; vous pourrez republier le port plus tard.' },
         { name: 'type', label: 'Type', type: 'select', value: e ? e.type : 'http', options: [
           { value: 'http', label: 'Site web (HTTP) — noms de domaine, chemins, HTTPS' },
           { value: 'tcp', label: 'TCP brut — SSH, RDP, base de données, serveur de jeu…' }] },
@@ -3238,6 +3609,18 @@ exit 0
           lastTarget = v.target;
         }
         if (v.listen !== autoListen) listenTouched = true;
+        const hp = pubPort(v.target, v.target_port);
+        ui.help('unpublish', hp ? `Port publié aujourd’hui sur ${p.host_ip}:${hp}. Coché : le conteneur est recréé sans cette publication et le frontend peut reprendre le port ${hp}. Vous pourrez le republier plus tard.` : '');
+        if (!listenTouched && v.unpublish && hp && v.listen !== hp) {
+          // Même adresse qu'avant pour les utilisateurs : le frontend reprend le port publié.
+          autoListen = hp;
+          ui.set('listen', hp);
+          v.listen = hp;
+        } else if (!listenTouched && !v.unpublish && hp && v.listen === hp) {
+          autoListen = String(suggestListen(st, v.target_port));
+          ui.set('listen', autoListen);
+          v.listen = autoListen;
+        }
         if (!listenTouched && v.target_port !== lastTport) {
           autoListen = String(suggestListen(st, v.target_port));
           ui.set('listen', autoListen);
@@ -3255,15 +3638,19 @@ exit 0
         if (v.target === 'ip' && ip2n(v.target_ip) === null) return 'Adresse IP de la cible invalide.';
         if (!/^\d{1,5}$/.test(v.target_port) || +v.target_port < 1 || +v.target_port > 65535) return 'Port de l’application invalide.';
         if (!/^\d{1,5}$/.test(v.listen) || +v.listen < 1 || +v.listen > 65535) return 'Port sur Unraid invalide.';
-        if (v.enabled && (p.busy_ports || []).includes(+v.listen) && !(e && +e.listen === +v.listen))
+        const hp = pubPort(v.target, v.target_port);
+        if (hp && +v.listen === +hp && !v.unpublish)
+          return `Le port ${v.listen} est publié par Docker pour « ${v.target.slice(3)} » : cochez « Retirer la publication Docker » pour que le frontend le reprenne, ou choisissez un autre port.`;
+        if (v.enabled && (p.busy_ports || []).includes(+v.listen) && !(e && +e.listen === +v.listen) && !(v.unpublish && hp && +v.listen === +hp))
           return `Le port ${v.listen} est déjà utilisé sur Unraid` + (+v.listen === 80 || +v.listen === 443 ? ' (interface web)' : '') + '.';
         return '';
       },
       submit: e ? 'Enregistrer' : 'Créer',
       send: v => {
         delete v.preview;
+        if (!pubPort(v.target, v.target_port)) v.unpublish = false;
         return ['save_frontend', { ...v, id: e ? e.id : '' },
-          r => r.state === 'ok' ? `Frontend prêt : ${r.url}` : r.state === 'off' ? 'Frontend enregistré (désactivé).' : `Enregistré, mais la cible est injoignable : ${r.error}`];
+          r => (v.unpublish ? 'Publication Docker retirée. ' : '') + (r.state === 'ok' ? `Frontend prêt : ${r.url}` : r.state === 'off' ? 'Frontend enregistré (désactivé).' : `Enregistré, mais la cible est injoignable : ${r.error}`)];
       }
     });
     return v || null;
@@ -3300,8 +3687,28 @@ exit 0
   };
 
   VMNet.act.deleteFrontend = async r => {
-    if (await VMNet.confirm('Supprimer le frontend', `Supprimer « ${r.name} » (${r.url}) ?`, true))
-      return VMNet.run('delete_frontend', { id: r.id }, 'Frontend supprimé.');
+    const st = VMNet.state || {};
+    // Port de l'application dont le plugin a retiré la publication, et qu'aucun autre frontend ne sert ?
+    const c = r.target.startsWith('ct:') ? (st.containers || []).find(x => 'ct:' + x.name === r.target) : null;
+    const port = c && c.ports.find(x => x.proto === 'tcp' && x.port === +r.target_port && x.unpublished && x.host_port === '');
+    const others = ((st.proxy || {}).rules || []).some(o => o.id !== r.id && o.target === r.target && +o.target_port === +r.target_port);
+    if (!port || !c.template) {
+      if (await VMNet.confirm('Supprimer le frontend', `Supprimer « ${r.name} » (${r.url}) ?`, true))
+        return VMNet.run('delete_frontend', { id: r.id }, 'Frontend supprimé.');
+      return null;
+    }
+    return VMNet.form({
+      title: 'Supprimer le frontend',
+      intro: `Supprimer « ${r.name} » (${r.url}) ?`,
+      // Proposé (coché) si plus aucun frontend ne sert ce port de l'application ; sinon proposé décoché.
+      fields: [{ name: 'republish', type: 'checkbox', value: !others,
+        label: `Republier le port ${port.port} de « ${c.name} » sur ${(st.proxy || {}).host_ip}:${port.was}, comme avant`,
+        help: others ? 'D’autres frontends servent encore cette application : la publication Docker n’est pas nécessaire pour eux.'
+          : 'Sinon, l’application reste joignable seulement par ses réseaux (vous pourrez la republier plus tard en cliquant sur son port).' }],
+      submit: 'Supprimer',
+      send: v => ['delete_frontend', { id: r.id, republish: v.republish },
+        res => res.republished ? `Frontend supprimé, port ${port.port} republié sur ${res.republished}.` : 'Frontend supprimé.']
+    });
   };
   VMNet.act.toggleFrontend = r => VMNet.run('save_frontend', { ...r, enabled: !r.enabled }, r.enabled ? 'Frontend désactivé.' : 'Frontend activé.');
   VMNet.act.restartProxy = async () => {
@@ -3940,7 +4347,7 @@ exit 0
       parts.push(h('h4', { class: 'vmnet-h4' }, o.name), kv('État', o.state), kv('Image', o.image),
         kv('Réseaux Docker', o.network_mode === 'host' ? 'hôte (host)' : (o.docker_networks.join(', ') || '—')),
         h('div', { class: 'vmnet-pblock' }, h('span', { class: 'vmnet-plabel' }, 'Ports'), V.portChips(o)),
-        o.ports.length ? h('p', { class: 'vmnet-muted vmnet-small' }, 'Cliquez sur un port pour le publier par un frontend. « ⇢ Unraid » : déjà publié par Docker.') : null);
+        o.ports.length ? h('p', { class: 'vmnet-muted vmnet-small' }, 'Cliquez sur un port : créer un frontend, retirer ou remettre sa publication Docker. « ⇢ Unraid » : publié par Docker.') : null);
       o.links.forEach(l => parts.push(h('div', { class: 'vmnet-card' }, kv('Réseau', V.targetLabel(l.target)), kv('IP', l.ip || 'auto'),
         h('div', { class: 'vmnet-actions' }, btn('Retirer', () => V.act.unlinkCt(o, l), 'vmnet-danger-text')))));
       parts.push(linkPicker(n), ...frontendsOf(o.id));
@@ -4310,7 +4717,7 @@ exit 0
 
     const cts = st.containers || [];
     const ctTable = cts.length ? h('table', { class: 'vmnet-table' },
-      h('thead', null, h('tr', null, h('th', null, 'Conteneur'), h('th', null, 'État'), h('th', null, 'Réseau'), h('th', null, 'Ports (clic = créer un frontend)'), h('th', null, 'Frontends'), h('th'))),
+      h('thead', null, h('tr', null, h('th', null, 'Conteneur'), h('th', null, 'État'), h('th', null, 'Réseau'), h('th', null, 'Ports (clic = actions)'), h('th', null, 'Frontends'), h('th'))),
       h('tbody', null, cts.map(c => {
         const fr = rules.filter(r => r.target === c.id);
         return h('tr', null,
@@ -4338,7 +4745,7 @@ exit 0
     root.replaceChildren(head,
       h('h3', { class: 'vmnet-h3' }, 'Frontends'), table,
       h('h3', { class: 'vmnet-h3' }, 'Conteneurs et ports'),
-      h('p', { class: 'vmnet-muted vmnet-small' }, '« ⇢ Unraid » : port déjà publié par Docker, joignable directement sur ' + p.host_ip + '. Les autres ports ne sont visibles que dans les réseaux du conteneur.'),
+      h('p', { class: 'vmnet-muted vmnet-small' }, '« ⇢ Unraid » : port publié par Docker, joignable directement sur ' + p.host_ip + '. « ⇢ retiré » : publication retirée par le plugin. Les autres ports ne sont visibles que dans les réseaux du conteneur. Cliquez sur un port pour créer un frontend, retirer ou remettre sa publication.'),
       ctTable,
       vmTable ? h('h3', { class: 'vmnet-h3' }, 'Machines virtuelles') : null, vmTable,
       h('h3', { class: 'vmnet-h3' }, 'Comment ça marche'),
@@ -4346,7 +4753,8 @@ exit 0
         h('li', null, 'Un conteneur nginx (« vmnet-proxy ») publie les ports choisis sur Unraid et transmet les requêtes à l’application. Il rejoint tout seul les réseaux des VM dont il a besoin.'),
         h('li', null, 'Plusieurs frontends peuvent partager un port s’ils ont des noms de domaine ou des chemins différents. Pour les noms, déclarez-les vers ' + p.host_ip + ' dans le DNS de votre box (ou /etc/hosts).'),
         h('li', null, 'Quand une application change d’adresse (conteneur redémarré, nouveau bail DHCP), la configuration suit dans les 2 minutes. Pour une VM, une IP fixe est plus sûre.'),
-        h('li', null, 'Chaque modification est vérifiée par nginx (« nginx -t ») avant d’être appliquée : en cas d’erreur, l’ancienne configuration reste en service.')));
+        h('li', null, 'Chaque modification est vérifiée par nginx (« nginx -t ») avant d’être appliquée : en cas d’erreur, l’ancienne configuration reste en service.'),
+        h('li', null, 'Retirer la publication Docker d’un port (proposé à la création d’un frontend, ou en cliquant sur le port) recrée le conteneur à partir de son modèle Unraid, sans télécharger d’image. Le modèle est modifié (copie gardée dans /boot/config/plugins/vmnetworks/template-backups) et le port peut être republié à l’identique.')));
   }
 
   function init() {

@@ -127,7 +127,15 @@ const ok = (c, what) => { console.log((c ? '  ok   ' : '  FAIL ') + what); if (!
   ok(/Jellyfin/.test(ftxt) && /http:\/\/192\.168\.3\.242:8097\//.test(ftxt) && /http:\/\/ha\.lan:8097\//.test(ftxt) && /192\.168\.3\.242:3389/.test(ftxt), 'onglet Frontends : règles et adresses');
   ok(/8096 ⇢ Unraid/.test(ftxt) && /8920/.test(ftxt), 'ports des conteneurs : 8096 publié, 8920 interne');
   await page.screenshot({ path: OUT + '/10-frontends.png', fullPage: true });
-  await page.evaluate(() => [...document.querySelectorAll('#vmnet-frontends .vmnet-port')].find(b => b.textContent.startsWith('8920')).click());
+  const clickChip = (ct, port) => page.evaluate((ct, port) => {
+    const row = [...document.querySelectorAll('#vmnet-frontends tr')].find(tr => tr.querySelector('.vmnet-port') && tr.querySelector('td strong')?.textContent === ct);
+    [...row.querySelectorAll('.vmnet-port')].find(b => b.textContent.startsWith(port)).click();
+  }, ct, port);
+  const clickModalBtn = label => page.evaluate(label => [...document.querySelectorAll('.vmnet-modal .vmnet-btn')].find(b => b.textContent.startsWith(label)).click(), label);
+  await clickChip('jellyfin', '8920');
+  await page.waitForSelector('.vmnet-modal');
+  ok(/Port interne/.test(await page.$eval('.vmnet-modal', e => e.innerText)), 'clic sur un port interne : fenêtre du port');
+  await clickModalBtn('Créer un frontend');
   await page.waitForSelector('.vmnet-modal input[name="listen"]');
   const form = () => page.evaluate(() => {
     const q = n => document.querySelector('.vmnet-modal [name="' + n + '"]');
@@ -158,6 +166,66 @@ const ok = (c, what) => { console.log((c ? '  ok   ' : '  FAIL ') + what); if (!
   ok(/80 est déjà utilisé/.test(await page.$eval('.vmnet-modal .vmnet-form-error', e => e.textContent)), 'port 80 refusé dans le formulaire');
   await page.keyboard.press('Escape');
   await page.waitForSelector('.vmnet-modal', { hidden: true });
+
+  // Retirer puis remettre la publication Docker d'un port (manuel)
+  const chipText = (ct, port) => page.evaluate((ct, port) => {
+    const row = [...document.querySelectorAll('#vmnet-frontends tr')].find(tr => tr.querySelector('.vmnet-port') && tr.querySelector('td strong')?.textContent === ct);
+    return [...row.querySelectorAll('.vmnet-port')].find(b => b.textContent.startsWith(port)).textContent;
+  }, ct, port);
+  await clickChip('nginx', '80');
+  await page.waitForSelector('.vmnet-modal');
+  await page.screenshot({ path: OUT + '/13-port.png' });
+  await clickModalBtn('Retirer la publication Docker');
+  await page.waitForFunction(() => /ne sera plus publié/.test(document.querySelector('.vmnet-modal')?.innerText || ''), { timeout: 3000 });
+  await clickModalBtn('Confirmer');
+  ok(await page.waitForFunction(() => {
+    const row = [...document.querySelectorAll('#vmnet-frontends tr')].find(tr => tr.querySelector('.vmnet-port') && tr.querySelector('td strong')?.textContent === 'nginx');
+    return row && /80 ⇢ retiré/.test(row.innerText);
+  }, { timeout: 10000 }).then(() => true, () => false), 'publication de nginx:80 retirée (« 80 ⇢ retiré »)');
+  await clickChip('nginx', '80');
+  await page.waitForSelector('.vmnet-modal');
+  await clickModalBtn('Republier sur 8088');
+  await page.waitForFunction(() => /de nouveau publié/.test(document.querySelector('.vmnet-modal')?.innerText || ''), { timeout: 3000 });
+  await clickModalBtn('Confirmer');
+  ok(await page.waitForFunction(() => {
+    const row = [...document.querySelectorAll('#vmnet-frontends tr')].find(tr => tr.querySelector('.vmnet-port') && tr.querySelector('td strong')?.textContent === 'nginx');
+    return row && /8088→80|80 ⇢ 8088/.test(row.innerText);
+  }, { timeout: 10000 }).then(() => true, () => false), 'republié : ' + (await chipText('nginx', '80').catch(() => '?')));
+
+  // Frontend qui reprend le port publié (option proposée), puis suppression avec republication
+  await clickChip('jellyfin', '8096');
+  await page.waitForSelector('.vmnet-modal');
+  await clickModalBtn('Créer un frontend');
+  await page.waitForSelector('.vmnet-modal input[name="unpublish"]');
+  const unpubVisible = await page.$eval('.vmnet-modal input[name="unpublish"]', e => e.closest('label').style.display !== 'none');
+  ok(unpubVisible, 'formulaire : option « Retirer la publication Docker » proposée pour 8096');
+  ok(!(await page.$eval('.vmnet-modal input[name="unpublish"]', e => e.checked)), 'option décochée par défaut');
+  await page.$eval('.vmnet-modal input[name="listen"]', e => { e.value = '8096'; e.dispatchEvent(new Event('input')); });
+  await page.click('.vmnet-modal .vmnet-primary');
+  await sleep(300);
+  ok(/cochez « Retirer la publication Docker »/.test(await page.$eval('.vmnet-modal .vmnet-form-error', e => e.textContent)), 'port 8096 sans l’option : explication dans le formulaire');
+  await page.click('.vmnet-modal input[name="unpublish"]');
+  await page.$eval('.vmnet-modal input[name="name"]', e => { e.value = 'Jellyfin direct'; e.dispatchEvent(new Event('input')); });
+  await page.screenshot({ path: OUT + '/14-frontend-depublier.png' });
+  await page.click('.vmnet-modal .vmnet-primary');
+  await page.waitForSelector('.vmnet-modal', { hidden: true, timeout: 10000 });
+  ok(await page.waitForFunction(() => /Jellyfin direct[\s\S]*http:\/\/192\.168\.3\.242:8096\//.test(document.querySelector('#vmnet-frontends').innerText), { timeout: 8000 }).then(() => true, () => false),
+    'frontend sur :8096, publication Docker retirée');
+  ok(/8096 ⇢ retiré/.test(await chipText('jellyfin', '8096')), 'pastille : 8096 ⇢ retiré');
+  await page.evaluate(() => {
+    const row = [...document.querySelectorAll('#vmnet-frontends tr')].find(tr => tr.querySelector('td strong')?.textContent === 'Jellyfin direct');
+    [...row.querySelectorAll('.vmnet-btn')].find(b => b.textContent === 'Supprimer').click();
+  });
+  await page.waitForSelector('.vmnet-modal input[name="republish"]');
+  ok(await page.$eval('.vmnet-modal input[name="republish"]', e => !e.checked), 'suppression : republication proposée, décochée car « Jellyfin » (:8097) sert encore l’application');
+  await page.click('.vmnet-modal input[name="republish"]');
+  await page.screenshot({ path: OUT + '/15-suppression-republier.png' });
+  await page.click('.vmnet-modal .vmnet-primary');
+  await page.waitForSelector('.vmnet-modal', { hidden: true, timeout: 10000 });
+  ok(await page.waitForFunction(() => {
+    const row = [...document.querySelectorAll('#vmnet-frontends tr')].find(tr => tr.querySelector('.vmnet-port') && tr.querySelector('td strong')?.textContent === 'jellyfin');
+    return row && /8096 ⇢ Unraid/.test(row.innerText);
+  }, { timeout: 10000 }).then(() => true, () => false), 'frontend supprimé, 8096 republié');
 
   // Configuration nginx avancée invalide : refusée, message dans le formulaire
   await page.evaluate(() => [...document.querySelectorAll('#vmnet-frontends .vmnet-btn')].find(b => b.textContent.startsWith('nginx avancé')).click());

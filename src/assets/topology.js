@@ -582,7 +582,7 @@
       parts.push(h('h4', { class: 'vmnet-h4' }, o.name), kv('État', o.state), kv('Image', o.image),
         kv('Réseaux Docker', o.network_mode === 'host' ? 'hôte (host)' : (o.docker_networks.join(', ') || '—')),
         h('div', { class: 'vmnet-pblock' }, h('span', { class: 'vmnet-plabel' }, 'Ports'), V.portChips(o)),
-        o.ports.length ? h('p', { class: 'vmnet-muted vmnet-small' }, 'Cliquez sur un port pour le publier par un frontend. « ⇢ Unraid » : déjà publié par Docker.') : null);
+        o.ports.length ? h('p', { class: 'vmnet-muted vmnet-small' }, 'Cliquez sur un port : créer un frontend, retirer ou remettre sa publication Docker. « ⇢ Unraid » : publié par Docker.') : null);
       o.links.forEach(l => parts.push(h('div', { class: 'vmnet-card' }, kv('Réseau', V.targetLabel(l.target)), kv('IP', l.ip || 'auto'),
         h('div', { class: 'vmnet-actions' }, btn('Retirer', () => V.act.unlinkCt(o, l), 'vmnet-danger-text')))));
       parts.push(linkPicker(n), ...frontendsOf(o.id));

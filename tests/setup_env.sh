@@ -47,6 +47,36 @@ st = {
 }
 json.dump(st, open(sys.argv[1], "w"), indent=1)
 EOF
+# Modèles Unraid (dockerMan) : jellyfin au format actuel, nginx à l'ancien format (Networking/Publish)
+mkdir -p "$T/templates"
+cat > "$T/templates/my-jellyfin.xml" <<'EOF2'
+<?xml version="1.0"?>
+<Container version="2">
+  <Name>jellyfin</Name>
+  <Repository>jellyfin/jellyfin</Repository>
+  <Network>bridge</Network>
+  <Config Name="WebUI" Target="8096" Default="8096" Mode="tcp" Description="Interface web" Type="Port" Display="always" Required="false" Mask="false">8096</Config>
+  <Config Name="Config" Target="/config" Default="" Mode="rw" Description="" Type="Path" Display="always" Required="false" Mask="false">/mnt/user/appdata/jellyfin</Config>
+</Container>
+EOF2
+cat > "$T/templates/my-nginx.xml" <<'EOF2'
+<?xml version="1.0"?>
+<Container>
+  <Name>nginx</Name>
+  <Repository>nginx:alpine</Repository>
+  <Networking>
+    <Mode>bridge</Mode>
+    <Publish>
+      <Port>
+        <HostPort>8088</HostPort>
+        <ContainerPort>80</ContainerPort>
+        <Protocol>tcp</Protocol>
+      </Port>
+    </Publish>
+  </Networking>
+</Container>
+EOF2
+export VMNET_DOCKERMAN_TEMPLATES="$T/templates" VMNET_RECREATE_CMD="python3 $HERE/mock_recreate.py"
 export PATH="$T/bin:$PATH"
 export VMNET_CFG_DIR="$T/cfg" VMNET_RUN_DIR="$T/run" VMNET_PLUGIN_DIR="$HERE/../src" \
        VMNET_LIBVIRT_STATUS_DIR="$T/libvirt" VMNET_SYS_NET="$T/sys" VMNET_DOCKER_AUTOSTART="$T/autostart" VMNET_NO_CSRF=1

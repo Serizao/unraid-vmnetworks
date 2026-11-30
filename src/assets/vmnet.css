@@ -168,9 +168,12 @@
   border: 1px solid var(--vn-border); background: var(--vn-soft); color: var(--vn-fg); box-shadow: none;
 }
 .vmnet .vmnet-port:hover:not([disabled]), .vmnet-overlay .vmnet-port:hover:not([disabled]) { border-color: var(--vn-px); color: var(--vn-px); }
-.vmnet .vmnet-port[disabled], .vmnet-overlay .vmnet-port[disabled] { cursor: default; opacity: 0.6; }
 .vmnet .vmnet-port-pub, .vmnet-overlay .vmnet-port-pub { border-color: rgba(47, 168, 79, 0.45); background: rgba(47, 168, 79, 0.1); }
 .vmnet-port-host { color: var(--vn-ok); }
+.vmnet .vmnet-port-unpub, .vmnet-overlay .vmnet-port-unpub { border-style: dashed; }
+.vmnet .vmnet-port-unpub .vmnet-port-host, .vmnet-overlay .vmnet-port-unpub .vmnet-port-host { color: var(--vn-muted); }
+.vmnet .vmnet-port-back, .vmnet-overlay .vmnet-port-back { border-color: rgba(227, 155, 27, 0.6); background: rgba(227, 155, 27, 0.12); }
+.vmnet .vmnet-port-back .vmnet-port-host, .vmnet-overlay .vmnet-port-back .vmnet-port-host { color: var(--vn-warn); }
 .vmnet-pblock { display: flex; gap: 8px; align-items: baseline; padding: 4px 0; font-size: 12px; border-bottom: 1px dashed var(--vn-border); }
 .vmnet-plabel { color: var(--vn-muted); }
 .vmnet a.vmnet-a, .vmnet-overlay a.vmnet-a { color: var(--vn-px); text-decoration: none; word-break: break-all; }

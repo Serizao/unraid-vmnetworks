@@ -32,6 +32,11 @@ if (!is_array($data)) $data = [];
 $s = fn(string $k, string $def = '') => trim((string)($data[$k] ?? $def));
 
 $readOnly = ['state', 'proxy_config'];
+
+/** Un conteneur recréé change d'adresse : les frontends suivent tout de suite. */
+function vmn_api_follow(): void {
+  try { vmn_proxy_refresh(); } catch (VmnError $e) { vmn_log('frontends : ' . $e->getMessage()); }
+}
 $lock = in_array($action, $readOnly, true) ? null : vmn_lock();
 
 try {
@@ -56,7 +61,9 @@ try {
     case 'unlink_router':    $res = vmn_unlink_router($s('id'), $s('target')); break;
     case 'save_layout':      $res = vmn_save_layout((array)($data['layout'] ?? [])); break;
     case 'save_frontend':    $res = vmn_proxy_save_rule($data); break;
-    case 'delete_frontend':  $res = vmn_proxy_delete_rule($s('id')); break;
+    case 'delete_frontend':  $res = vmn_proxy_delete_rule($s('id'), vmn_bool($data['republish'] ?? false)); vmn_api_follow(); break;
+    case 'unpublish_port':   $res = vmn_unpublish_port($s('container'), (int)$s('port'), $s('proto', 'tcp')); vmn_api_follow(); break;
+    case 'republish_port':   $res = vmn_republish_port($s('container'), (int)$s('port'), $s('proto', 'tcp')); vmn_api_follow(); break;
     case 'proxy_settings':   $res = vmn_proxy_settings($data); break;
     case 'proxy_config':     $res = vmn_proxy_config_text(); break;
     case 'proxy_restart':    $res = vmn_proxy_restart(); break;

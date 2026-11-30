@@ -441,10 +441,30 @@ function vmn_proxy_save_rule(array $in): array {
   if ($id === '') { $i = 1; while (isset($cfg['proxy']['rules']["f$i"])) $i++; $id = "f$i"; }
   $prev = $cfg['proxy']['rules'][$id] ?? null;
   $busy = vmn_proxy_busy_ports($col);
-  // Un port déjà servi par ce frontend n'est pas « pris ».
+  // Option : retirer la publication Docker du port de l'application (le frontend peut alors reprendre ce port).
+  $unpub = null;
+  if (vmn_bool($in['unpublish'] ?? false) && str_starts_with((string)($in['target'] ?? ''), 'ct:')) {
+    $ctName = substr((string)$in['target'], 3);
+    $tp = (int)($in['target_port'] ?? 0);
+    foreach ($col['cts'][$ctName]['ports'] ?? [] as $p) {
+      if ($p['port'] === $tp && $p['proto'] === 'tcp' && $p['host_port'] !== '') $unpub = [$ctName, $tp, (int)$p['host_port']];
+    }
+    if (!$unpub) throw new VmnError("Le port $tp de « $ctName » n’est pas publié par Docker.");
+    $busy = array_values(array_diff($busy, [$unpub[2]]));
+  }
   $rule = vmn_proxy_normalize($in, $cfg, $id, $busy);
+  if ($unpub) {
+    vmn_unpublish_port($unpub[0], $unpub[1], 'tcp');
+    $cfg = vmn_cfg_load();
+    $col = vmn_collect($cfg);
+  }
   $cfg['proxy']['rules'][$id] = $rule;
-  $res = vmn_proxy_apply($cfg, $col);
+  try {
+    $res = vmn_proxy_apply($cfg, $col);
+  } catch (VmnError $e) {
+    if ($unpub) { try { vmn_republish_port($unpub[0], $unpub[1], 'tcp'); } catch (VmnError $e2) {} }
+    throw $e;
+  }
   vmn_cfg_save($cfg);
   $st = $res['status'][$id] ?? ['state' => 'off', 'error' => ''];
   vmn_log("frontend " . ($prev ? 'modifié' : 'créé') . ": {$rule['name']} (:{$rule['listen']})");
@@ -452,13 +472,23 @@ function vmn_proxy_save_rule(array $in): array {
           'state' => $st['state'], 'error' => $st['error']];
 }
 
-function vmn_proxy_delete_rule(string $id): array {
+function vmn_proxy_delete_rule(string $id, bool $republish = false): array {
   $cfg = vmn_cfg_load();
-  if (!isset($cfg['proxy']['rules'][$id])) throw new VmnError("Frontend introuvable.");
+  $r = $cfg['proxy']['rules'][$id] ?? null;
+  if (!$r) throw new VmnError("Frontend introuvable.");
   unset($cfg['proxy']['rules'][$id]);
   vmn_proxy_apply($cfg);
   vmn_cfg_save($cfg);
-  return ['id' => $id];
+  $res = ['id' => $id, 'republished' => false];
+  // Option : remettre la publication Docker retirée pour ce frontend (le port d'Unraid est libre maintenant).
+  if ($republish && str_starts_with($r['target'], 'ct:')) {
+    $ct = substr($r['target'], 3);
+    if (isset($cfg['unpublished'][$ct][vmn_port_key((int)$r['target_port'], 'tcp')])) {
+      $rp = vmn_republish_port($ct, (int)$r['target_port'], 'tcp');
+      $res['republished'] = $rp['host_port'];
+    }
+  }
+  return $res;
 }
 
 function vmn_proxy_settings(array $in): array {

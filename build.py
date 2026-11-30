@@ -22,8 +22,10 @@ FILES = [
     ("include/api.php", "include/api.php"),
     ("include/page.php", "include/page.php"),
     ("include/proxy.php", "include/proxy.php"),
+    ("include/ports.php", "include/ports.php"),
     ("scripts/apply.php", "scripts/apply.php"),
     ("scripts/refresh.php", "scripts/refresh.php"),
+    ("scripts/recreate.php", "scripts/recreate.php"),
     ("event/started", "event/started"),
     ("assets/vmnet.css", "assets/vmnet.css"),
     ("assets/vmnet.js", "assets/vmnet.js"),
@@ -71,6 +73,9 @@ def main() -> None:
 - Ponts et VLAN d'Unraid, liens VM et conteneurs Docker
 - Routeur virtuel (DHCP, DNS, NAT, routage entre réseaux)
 - Vue graphique avec glisser-relier
+
+###2026.11.30.3
+- Ports Docker : retirer la publication d'un port (proposé à la création d'un frontend, ou à la main) et la remettre (proposé à la suppression du frontend, ou à la main)
 
 ###2026.11.30.2
 - Frontends : proxy nginx vers les applications des VM et des conteneurs (par port, nom de domaine ou chemin, HTTP/HTTPS/TCP), configuration nginx avancée
