@@ -31,7 +31,7 @@ $data = json_decode((string)($_POST['data'] ?? '{}'), true);
 if (!is_array($data)) $data = [];
 $s = fn(string $k, string $def = '') => trim((string)($data[$k] ?? $def));
 
-$readOnly = ['state'];
+$readOnly = ['state', 'proxy_config'];
 $lock = in_array($action, $readOnly, true) ? null : vmn_lock();
 
 try {
@@ -55,6 +55,11 @@ try {
     case 'link_router':      $res = vmn_link_router($s('id'), $s('target'), $s('ip')); break;
     case 'unlink_router':    $res = vmn_unlink_router($s('id'), $s('target')); break;
     case 'save_layout':      $res = vmn_save_layout((array)($data['layout'] ?? [])); break;
+    case 'save_frontend':    $res = vmn_proxy_save_rule($data); break;
+    case 'delete_frontend':  $res = vmn_proxy_delete_rule($s('id')); break;
+    case 'proxy_settings':   $res = vmn_proxy_settings($data); break;
+    case 'proxy_config':     $res = vmn_proxy_config_text(); break;
+    case 'proxy_restart':    $res = vmn_proxy_restart(); break;
     case 'reapply':          $res = ['report' => vmn_reapply()]; break;
     default:                 throw new VmnError("Action inconnue : $action");
   }

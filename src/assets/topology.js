@@ -16,10 +16,10 @@
     return e;
   }
 
-  const SIZE = { net: [220, 58], br: [190, 52], uplink: [200, 52], vm: [168, 50], ct: [168, 50], rt: [176, 50] };
+  const SIZE = { net: [220, 58], br: [190, 52], uplink: [200, 52], vm: [168, 50], ct: [168, 50], rt: [176, 50], px: [176, 50] };
   const ROWS = [
     ['top', n => n.kind === 'uplink' || n.kind === 'br', 56],
-    ['rt', n => n.kind === 'rt', 168],
+    ['rt', n => n.kind === 'rt' || n.kind === 'px', 168],
     ['net', n => n.kind === 'net', 292],
     ['vm', n => n.kind === 'vm', 432],
     ['ct', n => n.kind === 'ct', 560]
@@ -53,8 +53,11 @@
     (st.bridges || []).forEach(b => add(b.id, 'br', b));
     (st.networks || []).forEach(n => add(n.id, 'net', n));
     (st.routers || []).forEach(r => add(r.id, 'rt', r));
+    const rules = (st.proxy && st.proxy.rules) || [];
+    if (rules.length) add('px', 'px', st.proxy);
+    const published = new Set(rules.filter(r => r.enabled).map(r => r.target));
     (st.vms || []).forEach(v => add(v.id, 'vm', v));
-    (st.containers || []).filter(c => showIdle || c.links.length).forEach(c => add(c.id, 'ct', c));
+    (st.containers || []).filter(c => showIdle || c.links.length || published.has(c.id)).forEach(c => add(c.id, 'ct', c));
     const upId = upBridge ? upBridge.id : 'uplink';
 
     (st.networks || []).forEach(n => {
@@ -75,6 +78,11 @@
       if (nodes.has(c.id) && nodes.has(l.target))
         edges.push({ id: 'e:ct:' + c.id + '>' + l.target, from: c.id, to: l.target, kind: 'ct', label: l.ip || '', broken: !l.connected, data: { ct: c, link: l } });
     }));
+    rules.forEach(r => {
+      if (r.target !== 'ip' && nodes.has(r.target))
+        edges.push({ id: 'e:px:' + r.id, from: 'px', to: r.target, kind: 'px', label: ':' + r.listen + (r.type === 'http' && r.path !== '/' ? r.path : ''),
+                     broken: r.status === 'error', off: r.status === 'off', data: { rule: r } });
+    });
     if (selected && !(selected.type === 'node' ? nodes.has(selected.id) : edges.some(e => e.id === selected.id))) selected = null;
   }
 
@@ -159,6 +167,8 @@
       g.append(s('circle', { cx: 11, cy: 11, r: 10 }), s('path', { d: 'M5 8h10l-3-3 M17 14H7l3 3' }));
     } else if (kind === 'net') {
       g.append(s('path', { d: 'M1 11h20 M4 11V5 M11 11V5 M18 11V5 M4 11v6 M11 11v6 M18 11v6' }), s('circle', { cx: 4, cy: 4, r: 2 }), s('circle', { cx: 11, cy: 4, r: 2 }), s('circle', { cx: 18, cy: 4, r: 2 }));
+    } else if (kind === 'px') {
+      g.append(s('circle', { cx: 11, cy: 11, r: 10 }), s('ellipse', { cx: 11, cy: 11, rx: 4.5, ry: 10 }), s('path', { d: 'M1 11h20 M3 6h16 M3 16h16' }));
     } else if (kind === 'br') {
       g.append(s('rect', { x: 3, y: 4, width: 16, height: 12, rx: 2 }), s('path', { d: 'M7 16v4 M11 16v4 M15 16v4 M7 8h8' }));
     } else {
@@ -174,7 +184,14 @@
       case 'br': return [o.name + (o.vlan !== null ? ' · VLAN ' + o.vlan : ''), (o.ip || 'sans adresse') + (o.link ? '' : ' · débranché')];
       case 'uplink': return ['LAN / Internet', (o.dev || '?') + (o.wifi ? ' (Wi-Fi)' : '') + (o.ip ? ' · ' + o.ip.split('/')[0] : '')];
       case 'vm': return [o.name, o.state === 'running' ? 'allumée' : 'éteinte'];
-      case 'ct': return [o.name, o.state === 'running' ? 'conteneur' : 'conteneur · ' + o.state];
+      case 'ct': {
+        const ports = V.portsText(o, 3);
+        return [o.name, (o.state === 'running' ? '' : o.state + ' · ') + (ports ? 'ports ' + ports : 'conteneur')];
+      }
+      case 'px': {
+        const n = o.rules.length;
+        return ['Frontends', n + (n > 1 ? ' règles' : ' règle') + (o.published.length ? ' · :' + o.published.join(' :') : ' · proxy ' + (o.state === 'absent' ? 'absent' : o.state))];
+      }
       case 'rt': return [o.label, 'routeur' + (o.nat ? ' · NAT' : '') + (o.state === 'running' ? '' : ' · ' + o.state)];
     }
     return [n.id, ''];
@@ -184,6 +201,7 @@
     const o = n.obj;
     if (n.kind === 'net') return o.active ? 'vn-ok' : 'vn-down';
     if (n.kind === 'vm' || n.kind === 'ct' || n.kind === 'rt') return o.state === 'running' ? 'vn-ok' : 'vn-down';
+    if (n.kind === 'px') return o.state === 'running' ? (o.rules.some(r => r.status === 'error') ? 'vn-warn' : 'vn-ok') : (o.rules.some(r => r.enabled) ? 'vn-down' : 'vn-ok');
     if (n.kind === 'br') return o.link ? 'vn-ok' : 'vn-warn';
     return 'vn-ok';
   }
@@ -203,9 +221,9 @@
       s('text', { class: 'vn-sub', x: 44, y: n.h / 2 + 13 }, fit(sub, n.w - 54, 6.1)),
       s('circle', { class: 'vn-dot ' + statusClass(n), cx: n.w - 12, cy: 12, r: 4.5 })
     );
-    if (n.kind === 'vm' || n.kind === 'ct' || n.kind === 'rt') {
+    if (n.kind === 'vm' || n.kind === 'ct' || n.kind === 'rt' || n.kind === 'px') {
       g.append(s('g', { class: 'vn-port', transform: `translate(${n.w},${n.h / 2})` },
-        s('title', null, 'Glisser vers un réseau pour relier'),
+        s('title', null, n.kind === 'px' ? 'Glisser vers une VM ou un conteneur pour créer un frontend' : 'Glisser vers un réseau pour relier'),
         s('circle', { r: 9 }), s('path', { d: 'M-4 0h8M0 -4v8' })));
     }
     return g;
@@ -237,7 +255,7 @@
     if (!F || !T || F.x === null || T.x === null) return;
     // Plusieurs liens partant d'une même VM : départs répartis sur la largeur.
     let dx = 0;
-    if (F.kind === 'vm' || F.kind === 'ct' || F.kind === 'rt') {
+    if (F.kind === 'vm' || F.kind === 'ct' || F.kind === 'rt' || F.kind === 'px') {
       const sib = edges.filter(x => x.from === F.id && nodes.get(x.to)?.x != null).sort((a, b) => nodes.get(a.to).x - nodes.get(b.to).x);
       const k = sib.length, i = sib.indexOf(e);
       if (k > 1) dx = (i - (k - 1) / 2) * Math.min(26, (F.w - 50) / (k - 1));
@@ -247,7 +265,7 @@
     // L'IP d'une VM ou d'un conteneur s'affiche près d'elle ; celle d'un routeur, près du réseau.
     // On essaie plusieurs positions le long du lien pour ne chevaucher ni un élément ni une autre étiquette.
     const ts = e.kind === 'vm' || e.kind === 'ct' ? [0.1, 0.17, 0.24, 0.31, 0.38, 0.45, 0.52, 0.6]
-      : e.kind === 'rt' ? [0.9, 0.83, 0.76, 0.69, 0.62, 0.55, 0.48] : [0.5, 0.42, 0.58, 0.34, 0.66];
+      : e.kind === 'rt' || e.kind === 'px' ? [0.9, 0.83, 0.76, 0.69, 0.62, 0.55, 0.48] : [0.5, 0.42, 0.58, 0.34, 0.66];
     let mid = null;
     if (e.label) {
       const w = e.label.length * 6.2 + 10;
@@ -315,6 +333,9 @@
 
   function canLink(src, tgt) {
     if (!src || !tgt || src.id === tgt.id) return false;
+    // Frontends : du proxy vers une VM ou un conteneur (ou l'inverse)
+    if (src.kind === 'px') return tgt.kind === 'vm' || tgt.kind === 'ct';
+    if (tgt.kind === 'px') return src.kind === 'vm' || src.kind === 'ct';
     if (tgt.kind === 'net') return true;
     if (tgt.kind === 'br') return src.kind !== 'rt';
     return false;
@@ -389,8 +410,13 @@
       svg.classList.remove('vn-linking');
       gNodes.querySelectorAll('.vn-target, .vn-hover').forEach(el => el.classList.remove('vn-target', 'vn-hover'));
       const t = nodeAt(ev);
-      if (t && canLink(g.src, t)) V.dlg.link(g.src.id, t.id);
-      else if (t) V.toast(g.src.kind === 'rt' ? 'Un routeur se relie à un réseau virtuel.' : 'Relâchez sur un réseau ou un pont.', 'info');
+      if (t && canLink(g.src, t)) {
+        if (g.src.kind === 'px') V.dlg.frontend(null, { target: t.id });
+        else if (t.kind === 'px') V.dlg.frontend(null, { target: g.src.id });
+        else V.dlg.link(g.src.id, t.id);
+      } else if (t) {
+        V.toast(g.src.kind === 'rt' ? 'Un routeur se relie à un réseau virtuel.' : g.src.kind === 'px' ? 'Relâchez sur une VM ou un conteneur.' : 'Relâchez sur un réseau ou un pont.', 'info');
+      }
     }
   }
 
@@ -426,6 +452,34 @@
 
   function netOf(target) { return (lastState.networks || []).find(n => n.id === target) || null; }
 
+  function frontendLink(r) {
+    return r.type === 'tcp' ? h('span', { class: 'vmnet-mono' }, r.url)
+      : h('a', { href: r.url, target: '_blank', rel: 'noopener', class: 'vmnet-mono vmnet-a' }, r.url);
+  }
+
+  function frontendCard(r, full) {
+    const st = r.status === 'ok' ? 'en ligne' : r.status === 'off' ? 'désactivé' : 'injoignable';
+    return [
+      full ? h('h4', { class: 'vmnet-h4' }, 'Frontend « ' + r.name + ' »') : h('strong', null, r.name),
+      kv('Adresse', frontendLink(r)), kv('Vers', V.frontendTarget(r) + ':' + r.target_port + (r.resolved ? '  (' + r.resolved + ')' : '')),
+      kv('État', st),
+      r.error ? h('p', { class: 'vmnet-warn-box' }, r.error) : null,
+      h('div', { class: 'vmnet-actions' }, btn('Modifier', () => V.dlg.frontend(r)),
+        btn(r.enabled ? 'Désactiver' : 'Activer', () => V.act.toggleFrontend(r)), btn('Supprimer', () => V.act.deleteFrontend(r), 'vmnet-danger-text'))
+    ].filter(Boolean);
+  }
+
+  function frontendsOf(targetId) {
+    const p = lastState.proxy || {};
+    if (!p.available) return [];
+    const list = (p.rules || []).filter(r => r.target === targetId);
+    return [h('h4', { class: 'vmnet-h4' }, 'Frontends'),
+      ...list.map(r => h('div', { class: 'vmnet-card' }, h('div', { class: 'vmnet-pkv' }, h('span', null, r.name), frontendLink(r)),
+        r.error ? h('p', { class: 'vmnet-warn-box' }, r.error) : null)),
+      list.length ? null : h('p', { class: 'vmnet-muted' }, 'Pas encore publié sur le réseau local.'),
+      h('div', { class: 'vmnet-actions' }, btn('+ Frontend', () => V.dlg.frontend(null, { target: targetId })))].filter(Boolean);
+  }
+
   function renderPanel() {
     if (!panel) return;
     const st = lastState || {};
@@ -434,6 +488,7 @@
         h('h4', { class: 'vmnet-h4' }, 'Mode d’emploi'),
         h('ul', { class: 'vmnet-help' },
           h('li', null, 'Glissez le ', h('span', { class: 'vmnet-plus' }, '+'), ' d’une VM, d’un conteneur ou d’un routeur jusqu’à un réseau pour les relier.'),
+          h('li', null, 'Pour publier une application sur le réseau local, glissez le ', h('span', { class: 'vmnet-plus' }, '+'), ' d’une VM ou d’un conteneur jusqu’au nœud « Frontends » (bouton « + Frontend » s’il n’existe pas encore).'),
           h('li', null, 'Cliquez sur un élément ou sur un lien pour voir ses détails et les actions possibles.'),
           h('li', null, 'Déplacez les éléments à la souris : la disposition est mémorisée.')),
         h('h4', { class: 'vmnet-h4' }, 'Légende'),
@@ -441,7 +496,8 @@
           ['nat', 'isolated', 'route', 'l2'].map(m => h('div', null, h('span', { class: 'vmnet-chip vn-chip-' + m }), V.modeLabel(m))),
           h('div', null, h('span', { class: 'vmnet-chip vn-chip-br' }), 'Pont / VLAN Unraid'),
           h('div', null, h('span', { class: 'vmnet-line-sample vn-ls-ct' }), 'Lien conteneur'),
-          h('div', null, h('span', { class: 'vmnet-line-sample vn-ls-rt' }), 'Lien routeur')),
+          h('div', null, h('span', { class: 'vmnet-line-sample vn-ls-rt' }), 'Lien routeur'),
+          h('div', null, h('span', { class: 'vmnet-line-sample vn-ls-px' }), 'Frontend (proxy)')),
         st.uplink && st.uplink.wifi ? h('p', { class: 'vmnet-warn-box' }, 'Unraid est connecté en Wi-Fi : les VM ne peuvent pas utiliser br0. Utilisez un réseau NAT, ou branchez un câble Ethernet.') : null
       );
       return;
@@ -479,6 +535,8 @@
             h('p', { class: 'vmnet-muted' }, 'Dans l’autre sens (depuis un réseau dont ce routeur est la passerelle), ça marche sans rien faire.'));
         }
         parts.push(h('div', { class: 'vmnet-actions' }, btn('Déconnecter', () => V.act.unlinkRt(rt, link), 'vmnet-danger')));
+      } else if (e.kind === 'px') {
+        parts.push(...frontendCard(e.data.rule, true));
       } else {
         parts.push(h('p', { class: 'vmnet-p' }, e.label === 'NAT' ? 'Accès Internet par traduction d’adresses (NAT) via Unraid.' : 'Réseau routé : joignable depuis le LAN si votre box connaît la route.'));
       }
@@ -519,12 +577,15 @@
             btn('Retirer', () => V.act.unlinkVm(o, i), 'vmnet-danger-text'))));
       });
       if (!o.ifaces.length) parts.push(h('p', { class: 'vmnet-muted' }, 'Aucune carte réseau.'));
-      parts.push(linkPicker(n));
+      parts.push(linkPicker(n), ...frontendsOf(o.id));
     } else if (n.kind === 'ct') {
-      parts.push(h('h4', { class: 'vmnet-h4' }, o.name), kv('État', o.state), kv('Image', o.image), kv('Réseaux Docker', o.docker_networks.join(', ') || '—'));
+      parts.push(h('h4', { class: 'vmnet-h4' }, o.name), kv('État', o.state), kv('Image', o.image),
+        kv('Réseaux Docker', o.network_mode === 'host' ? 'hôte (host)' : (o.docker_networks.join(', ') || '—')),
+        h('div', { class: 'vmnet-pblock' }, h('span', { class: 'vmnet-plabel' }, 'Ports'), V.portChips(o)),
+        o.ports.length ? h('p', { class: 'vmnet-muted vmnet-small' }, 'Cliquez sur un port pour le publier par un frontend. « ⇢ Unraid » : déjà publié par Docker.') : null);
       o.links.forEach(l => parts.push(h('div', { class: 'vmnet-card' }, kv('Réseau', V.targetLabel(l.target)), kv('IP', l.ip || 'auto'),
         h('div', { class: 'vmnet-actions' }, btn('Retirer', () => V.act.unlinkCt(o, l), 'vmnet-danger-text')))));
-      parts.push(linkPicker(n));
+      parts.push(linkPicker(n), ...frontendsOf(o.id));
     } else if (n.kind === 'rt') {
       parts.push(h('h4', { class: 'vmnet-h4' }, o.label), kv('État', o.state === 'running' ? 'en marche' : o.state),
         kv('Internet (NAT)', o.nat ? 'oui' : 'non'), kv('Entre réseaux', o.forward ? 'autorisé' : 'bloqué'));
@@ -532,6 +593,12 @@
         kv('Rôle', l.services ? 'passerelle + DHCP + DNS' : 'routage'),
         h('div', { class: 'vmnet-actions' }, btn('Retirer', () => V.act.unlinkRt(o, l), 'vmnet-danger-text')))));
       parts.push(linkPicker(n), h('div', { class: 'vmnet-actions' }, btn('Réglages', () => V.dlg.router(o)), btn('Supprimer', () => V.act.deleteRouter(o), 'vmnet-danger')));
+    } else if (n.kind === 'px') {
+      parts.push(h('h4', { class: 'vmnet-h4' }, 'Frontends (proxy nginx)'),
+        kv('Proxy', o.state === 'running' ? 'en marche' : o.state), kv('Adresse d’Unraid', o.host_ip), kv('Ports ouverts', o.published.join(', ') || '—'));
+      o.rules.forEach(r => parts.push(h('div', { class: 'vmnet-card' }, ...frontendCard(r, false))));
+      parts.push(h('div', { class: 'vmnet-actions' }, btn('+ Frontend', () => V.dlg.frontend(), 'vmnet-primary'), btn('nginx avancé…', () => V.dlg.proxyConfig()),
+        btn('Voir nginx.conf', () => V.dlg.proxyView())));
     } else if (n.kind === 'br') {
       parts.push(h('h4', { class: 'vmnet-h4' }, o.name), kv('VLAN', o.vlan !== null ? String(o.vlan) : 'non'), kv('Adresse', o.ip || '—'), kv('Câble', o.link ? 'branché' : 'débranché'),
         o.apipa ? h('p', { class: 'vmnet-warn-box' }, 'Adresse automatique 169.254 : ce pont n’a pas reçu d’adresse de votre box (câble débranché ?).') : null,
@@ -578,6 +645,7 @@
     const toolbar = h('div', { class: 'vmnet-toolbar' },
       h('button', { type: 'button', class: 'vmnet-btn vmnet-primary', onclick: () => V.dlg.network() }, '+ Réseau'),
       h('button', { type: 'button', class: 'vmnet-btn', onclick: () => V.dlg.router() }, '+ Routeur'),
+      h('button', { type: 'button', class: 'vmnet-btn', onclick: () => V.dlg.frontend() }, '+ Frontend'),
       h('button', { type: 'button', class: 'vmnet-btn', onclick: () => { layout(true); draw(); scheduleSave(); } }, 'Disposition auto'),
       h('button', { type: 'button', class: 'vmnet-btn', title: 'Rafraîchir', onclick: () => V.refresh() }, '↻'),
       h('label', { class: 'vmnet-check' }, idleToggle, ' Afficher tous les conteneurs'),

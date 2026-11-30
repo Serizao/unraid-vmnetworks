@@ -1,0 +1,6 @@
+Menu="VMNetworks:3"
+Title="Frontends"
+Tag="globe"
+Markdown="false"
+---
+<?php $vmnet_page = 'frontends'; include '/usr/local/emhttp/plugins/vmnetworks/include/page.php'; ?>

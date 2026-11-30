@@ -17,17 +17,23 @@ FILES = [
     ("VMNetworks.page", "VMNetworks.page"),
     ("VMNetTopology.page", "VMNetTopology.page"),
     ("VMNetManage.page", "VMNetManage.page"),
+    ("VMNetFrontends.page", "VMNetFrontends.page"),
     ("include/lib.php", "include/lib.php"),
     ("include/api.php", "include/api.php"),
     ("include/page.php", "include/page.php"),
+    ("include/proxy.php", "include/proxy.php"),
     ("scripts/apply.php", "scripts/apply.php"),
+    ("scripts/refresh.php", "scripts/refresh.php"),
     ("event/started", "event/started"),
     ("assets/vmnet.css", "assets/vmnet.css"),
     ("assets/vmnet.js", "assets/vmnet.js"),
     ("assets/topology.js", "assets/topology.js"),
     ("assets/manage.js", "assets/manage.js"),
+    ("assets/frontends.js", "assets/frontends.js"),
     ("router/Dockerfile", "router/Dockerfile"),
     ("router/entrypoint.sh", "router/entrypoint.sh"),
+    ("proxy/Dockerfile", "proxy/Dockerfile"),
+    ("proxy/entrypoint.sh", "proxy/entrypoint.sh"),
 ]
 
 
@@ -65,13 +71,21 @@ def main() -> None:
 - Ponts et VLAN d'Unraid, liens VM et conteneurs Docker
 - Routeur virtuel (DHCP, DNS, NAT, routage entre réseaux)
 - Vue graphique avec glisser-relier
+
+###2026.11.30.2
+- Frontends : proxy nginx vers les applications des VM et des conteneurs (par port, nom de domaine ou chemin, HTTP/HTTPS/TCP), configuration nginx avancée
+- Ports exposés et publiés des conteneurs
+- Le routeur et le proxy sont reconstruits automatiquement après une mise à jour
+
+###2026.11.30.1
+- Correctif : « Jeton de sécurité invalide » sur Unraid
 </CHANGES>
 
 <!-- Préparation : on repart d'un dossier propre -->
 <FILE Run="/bin/bash">
 <INLINE>
 rm -rf &plugdir;
-mkdir -p &plugdir;/include &plugdir;/assets &plugdir;/scripts &plugdir;/event &plugdir;/router &cfgdir;
+mkdir -p &plugdir;/include &plugdir;/assets &plugdir;/scripts &plugdir;/event &plugdir;/router &plugdir;/proxy &cfgdir;
 </INLINE>
 </FILE>
 
@@ -79,8 +93,14 @@ mkdir -p &plugdir;/include &plugdir;/assets &plugdir;/scripts &plugdir;/event &p
 <!-- Finalisation -->
 <FILE Run="/bin/bash">
 <INLINE>
-chmod 0755 &plugdir;/event/started &plugdir;/router/entrypoint.sh
-mkdir -p /var/lib/&name;/routers
+chmod 0755 &plugdir;/event/started &plugdir;/router/entrypoint.sh &plugdir;/proxy/entrypoint.sh
+mkdir -p /var/lib/&name;/routers /var/lib/&name;/proxy
+# Tâche planifiée : la configuration des frontends suit les changements d'adresse (toutes les 2 minutes)
+cat > &cfgdir;/&name;.cron &lt;&lt;'CRON'
+# vmnetworks : met à jour les adresses des frontends
+*/2 * * * * php &plugdir;/scripts/refresh.php &amp;> /dev/null
+CRON
+[ -x /usr/local/sbin/update_cron ] &amp;&amp; /usr/local/sbin/update_cron
 # Réapplique la configuration si l'array tourne déjà (installation à chaud)
 if [ -S /var/run/libvirt/libvirt-sock ] || [ -S /var/run/docker.sock ]; then
   nohup php &plugdir;/scripts/apply.php 3 >/dev/null 2>&amp;1 &amp;
@@ -98,9 +118,11 @@ echo ""
 <FILE Run="/bin/bash" Method="remove">
 <INLINE>
 if command -v docker >/dev/null 2>&amp;1; then
-  ids=$(docker ps -aq --filter label=vmnetworks.router 2>/dev/null)
+  ids=$(docker ps -aq --filter label=vmnetworks.router 2>/dev/null; docker ps -aq --filter label=vmnetworks.proxy 2>/dev/null)
   [ -n "$ids" ] &amp;&amp; docker rm -f $ids >/dev/null 2>&amp;1
 fi
+rm -f &cfgdir;/&name;.cron
+[ -x /usr/local/sbin/update_cron ] &amp;&amp; /usr/local/sbin/update_cron
 rm -rf &plugdir; /var/lib/&name;
 echo "&name; désinstallé. Vos réseaux virtuels restent définis dans libvirt ; la configuration est conservée dans &cfgdir;."
 </INLINE>

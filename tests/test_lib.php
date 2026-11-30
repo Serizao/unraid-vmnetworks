@@ -134,7 +134,7 @@ $dmz = vmn_get_network('dmz');
 ok($dmz['mode'] === 'l2' && $dmz['subnet'] === '10.30.0.0/24' && $dmz['services_by'] === 'none', "dmz : sous-réseau gardé par le plugin, pas encore de services");
 $r = vmn_create_router(['label' => 'Routeur DMZ', 'nat' => true, 'forward' => true]);
 ok($r['id'] === 'r1', "routeur r1 créé");
-ok(in_array(VMN_ROUTER_IMAGE, mock()['images'], true), "image du routeur construite");
+ok(in_array(vmn_image('router'), mock()['images'], true), "image du routeur construite");
 ok(isset(mock()['containers']['vmnet-router-r1']), "conteneur du routeur lancé");
 $r = vmn_link_router('r1', 'net:dmz');
 ok($r['ip'] === '10.30.0.1' && $r['provides_services'], "r1 relié à dmz en .1, fournit DHCP/DNS");

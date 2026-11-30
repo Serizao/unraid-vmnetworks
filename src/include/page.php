@@ -16,7 +16,7 @@ if (empty($GLOBALS['vmnet_assets_loaded'])) {
   $vmnet_v = function ($f) use ($vmnet_dir) { return @filemtime("$vmnet_dir/$f") ?: '1'; };
   echo '<link rel="stylesheet" href="' . $vmnet_base . '/vmnet.css?v=' . $vmnet_v('vmnet.css') . '">' . "\n";
   echo '<script>window.VMNET_BOOT = ' . json_encode(['csrf' => $vmnet_csrf, 'api' => '/plugins/vmnetworks/include/api.php']) . ';</script>' . "\n";
-  foreach (['vmnet.js', 'topology.js', 'manage.js'] as $vmnet_js) {
+  foreach (['vmnet.js', 'topology.js', 'manage.js', 'frontends.js'] as $vmnet_js) {
     echo '<script src="' . $vmnet_base . '/' . $vmnet_js . '?v=' . $vmnet_v($vmnet_js) . '"></script>' . "\n";
   }
 }

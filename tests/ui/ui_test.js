@@ -24,10 +24,13 @@ const ok = (c, what) => { console.log((c ? '  ok   ' : '  FAIL ') + what); if (!
   await page.waitForSelector('#vmnet-topology .vn-node', { timeout: 8000 });
   const ids = await page.$$eval('#vmnet-topology .vn-node', els => els.map(e => e.dataset.id));
   console.log('    nœuds : ' + ids.join(', '));
-  for (const id of ['uplink', 'net:default', 'net:lab', 'net:iso', 'net:dmz', 'br:br0', 'br:br0.20', 'vm:Bazzite', 'vm:Windows 11', 'ct:jellyfin', 'ct:nginx', 'rt:r1'])
+  for (const id of ['uplink', 'net:default', 'net:lab', 'net:iso', 'net:dmz', 'br:br0', 'br:br0.20', 'vm:Bazzite', 'vm:Windows 11', 'ct:jellyfin', 'ct:nginx', 'rt:r1', 'px', 'ct:homeassistant'])
     ok(ids.includes(id), 'nœud ' + id);
   const edges = await page.$$eval('#vmnet-topology .vn-edge', els => els.map(e => e.dataset.edge));
   console.log('    liens : ' + edges.length);
+  ok(['e:px:f1', 'e:px:f2', 'e:px:f3'].every(e => edges.includes(e)), 'liens des frontends dessinés (proxy → jellyfin, HA, Windows 11)');
+  const jsub = await page.$eval('#vmnet-topology [data-id="ct:jellyfin"] .vn-sub', e => e.textContent);
+  ok(/^ports 8096/.test(jsub), 'ports affichés sous le conteneur : « ' + jsub + ' »');
   ok(edges.length >= 8, 'liens dessinés (' + edges.length + ')');
   // Pas de chevauchement de nœuds
   const overlap = await page.$$eval('#vmnet-topology .vn-node', els => {
@@ -48,7 +51,7 @@ const ok = (c, what) => { console.log((c ? '  ok   ' : '  FAIL ') + what); if (!
   await page.screenshot({ path: OUT + '/2-panneau-reseau.png' });
 
   // Lien routeur → réseau NAT : la commande de route est proposée
-  await page.click('#vmnet-topology [data-edge="e:rt:rt:r1>net:lab"] .vn-lbl-bg');
+  await page.$eval('#vmnet-topology [data-edge="e:rt:rt:r1>net:lab"] .vn-hit', el => el.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0 })));
   await sleep(200);
   const rtPanel = await page.$eval('#vmnet-topology .vn-panel', e => e.innerText);
   ok(/ip route add 10\.30\.0\.0\/24 via 10\.10\.0\.2/.test(rtPanel) && /route -p add 10\.30\.0\.0 mask 255\.255\.255\.0 10\.10\.0\.2/.test(rtPanel), 'commande de route proposée pour lab → dmz');
@@ -101,6 +104,72 @@ const ok = (c, what) => { console.log((c ? '  ok   ' : '  FAIL ') + what); if (!
   await page.screenshot({ path: OUT + '/6-erreur.png' });
   await page.keyboard.press('Escape');
   await sleep(300);
+
+  // Glisser le + du nœud Frontends vers une VM → formulaire pré-rempli
+  {
+    const pp = await (await page.$('#vmnet-topology [data-id="px"] .vn-port')).boundingBox();
+    const vb = await (await page.$('#vmnet-topology [data-id="vm:Bazzite"] .vn-box')).boundingBox();
+    await page.mouse.move(pp.x + pp.width / 2, pp.y + pp.height / 2);
+    await page.mouse.down();
+    for (let i = 1; i <= 12; i++) { await page.mouse.move(pp.x + (vb.x + vb.width / 2 - pp.x) * i / 12, pp.y + (vb.y + vb.height / 2 - pp.y) * i / 12); await sleep(15); }
+    await page.mouse.up();
+    await page.waitForSelector('.vmnet-modal select[name="target"]', { timeout: 3000 });
+    const t = await page.$eval('.vmnet-modal select[name="target"]', e => e.value);
+    ok(t === 'vm:Bazzite', 'glisser Frontends → Bazzite : formulaire de frontend vers la VM');
+    await page.keyboard.press('Escape');
+    await page.waitForSelector('.vmnet-modal', { hidden: true });
+  }
+
+  // Onglet Frontends
+  await page.click('#t3');
+  await sleep(400);
+  const ftxt = await page.$eval('#vmnet-frontends', e => e.innerText);
+  ok(/Jellyfin/.test(ftxt) && /http:\/\/192\.168\.3\.242:8097\//.test(ftxt) && /http:\/\/ha\.lan:8097\//.test(ftxt) && /192\.168\.3\.242:3389/.test(ftxt), 'onglet Frontends : règles et adresses');
+  ok(/8096 ⇢ Unraid/.test(ftxt) && /8920/.test(ftxt), 'ports des conteneurs : 8096 publié, 8920 interne');
+  await page.screenshot({ path: OUT + '/10-frontends.png', fullPage: true });
+  await page.evaluate(() => [...document.querySelectorAll('#vmnet-frontends .vmnet-port')].find(b => b.textContent.startsWith('8920')).click());
+  await page.waitForSelector('.vmnet-modal input[name="listen"]');
+  const form = () => page.evaluate(() => {
+    const q = n => document.querySelector('.vmnet-modal [name="' + n + '"]');
+    return { target: q('target').value, port: q('target_port').value, listen: q('listen').value, name: q('name').value,
+             preview: document.querySelector('.vmnet-preview').innerText, keepVisible: q('keep_path').closest('label').style.display !== 'none' };
+  });
+  let f = await form();
+  ok(f.target === 'ct:jellyfin' && f.port === '8920' && f.name === 'jellyfin', 'clic sur le port 8920 : formulaire pré-rempli');
+  ok(f.listen === '8920', 'port sur Unraid proposé : ' + f.listen);
+  ok(!f.keepVisible, 'option « transmettre le chemin » cachée pour « / »');
+  await page.$eval('.vmnet-modal input[name="path"]', e => { e.value = 'media'; e.dispatchEvent(new Event('input')); });
+  await page.$eval('.vmnet-modal input[name="domain"]', e => { e.value = 'jelly.lan'; e.dispatchEvent(new Event('input')); });
+  f = await form();
+  ok(f.keepVisible && /http:\/\/jelly\.lan:8920\/media\//.test(f.preview), 'aperçu : ' + f.preview.replace(/\s+/g, ' '));
+  await page.screenshot({ path: OUT + '/11-formulaire-frontend.png' });
+  await page.click('.vmnet-modal .vmnet-primary');
+  await page.waitForSelector('.vmnet-modal', { hidden: true, timeout: 8000 });
+  ok(await page.waitForFunction(() => /jelly\.lan:8920\/media\//.test(document.querySelector('#vmnet-frontends').innerText), { timeout: 8000 }).then(() => true, () => false), 'frontend créé et listé');
+  ok(apiCalls.includes('save_frontend'), 'appel save_frontend envoyé');
+
+  // Port déjà pris : refus dans le formulaire
+  await page.evaluate(() => [...document.querySelectorAll('#vmnet-frontends .vmnet-btn')].find(b => b.textContent === '+ Frontend').click());
+  await page.waitForSelector('.vmnet-modal select[name="target"]');
+  await page.select('.vmnet-modal select[name="target"]', 'ct:nginx');
+  await page.$eval('.vmnet-modal input[name="listen"]', e => { e.value = '80'; e.dispatchEvent(new Event('input')); });
+  await page.click('.vmnet-modal .vmnet-primary');
+  await sleep(300);
+  ok(/80 est déjà utilisé/.test(await page.$eval('.vmnet-modal .vmnet-form-error', e => e.textContent)), 'port 80 refusé dans le formulaire');
+  await page.keyboard.press('Escape');
+  await page.waitForSelector('.vmnet-modal', { hidden: true });
+
+  // Configuration nginx avancée invalide : refusée, message dans le formulaire
+  await page.evaluate(() => [...document.querySelectorAll('#vmnet-frontends .vmnet-btn')].find(b => b.textContent.startsWith('nginx avancé')).click());
+  await page.waitForSelector('.vmnet-modal textarea[name="custom_http"]');
+  await page.type('.vmnet-modal textarea[name="custom_http"]', 'server {\n  listen 9001;\n  directive_inconnue;\n}');
+  await page.type('.vmnet-modal input[name="extra_ports"]', '9001');
+  await page.click('.vmnet-modal .vmnet-primary');
+  ok(await page.waitForFunction(() => /nginx refuse/.test(document.querySelector('.vmnet-modal .vmnet-form-error')?.textContent || ''), { timeout: 8000 }).then(() => true, () => false),
+    'nginx refuse la config avancée : message dans le formulaire');
+  await page.screenshot({ path: OUT + '/12-nginx-avance.png' });
+  await page.keyboard.press('Escape');
+  await page.waitForSelector('.vmnet-modal', { hidden: true });
 
   // Onglet de gestion
   await page.click('#t2');

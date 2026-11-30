@@ -34,6 +34,7 @@ def load():
 def save(st):
     with open(STATE_FILE, "w") as f:
         json.dump(st, f, indent=1)
+    write_proc(st)
 
 
 def die(msg, rc=1):
@@ -188,6 +189,45 @@ def virsh(args, st):
 
 # ------------------------------------------------------------------ docker
 
+def nginx_test(c, conf_path):
+    """Vérifie la configuration avec un vrai nginx, en traduisant les chemins du conteneur."""
+    import subprocess, tempfile
+    m = c.get("mounts", {})
+    host = lambda p: next((src + p[len(dst):] for dst, src in m.items() if p.startswith(dst + "/")), p)
+    text = open(host(conf_path)).read()
+    data = m.get("/data", "/tmp")
+    os.makedirs(data, exist_ok=True)
+    if not os.path.exists(data + "/cert.pem"):
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=test",
+                        "-keyout", data + "/key.pem", "-out", data + "/cert.pem"], capture_output=True)
+    text = text.replace("include /etc/nginx/modules/*.conf;", "load_module /usr/lib/nginx/modules/ngx_stream_module.so;")
+    text = text.replace("/data/", data + "/")
+    with tempfile.NamedTemporaryFile("w", suffix=".conf", delete=False) as f:
+        f.write(text)
+    r = subprocess.run(["nginx", "-t", "-q", "-c", f.name, "-e", "/dev/stderr"], capture_output=True, text=True)
+    sys.stdout.write(r.stdout + r.stderr)
+    if r.returncode:
+        sys.exit(1)
+
+
+def write_proc(st):
+    """/proc/net/tcp simulé : ports de base de l'hôte + ports publiés par les conteneurs."""
+    d = os.environ.get("VMNET_PROC_NET")
+    if not d:
+        return
+    ports = set(st.get("host_ports", []))
+    for c in st["containers"].values():
+        if c.get("state") == "running":
+            ports.update(int(hp) for hp in c.get("ports", {}).values() if hp)
+    lines = ["  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode"]
+    for i, p in enumerate(sorted(ports)):
+        lines.append("   %d: 00000000:%04X 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 %d" % (i, p, 1000 + i))
+    lines.append("   99: 0100007F:1F90 0A00000A:D431 01 00000000:00000000 00:00000000 00000000     0        0 9999")
+    os.makedirs(d, exist_ok=True)
+    open(d + "/tcp", "w").write("\n".join(lines) + "\n")
+    open(d + "/tcp6", "w").write(lines[0] + "\n")
+
+
 def docker(args, st):
     cts = st["containers"]
     dnets = st["dnets"]
@@ -204,7 +244,9 @@ def docker(args, st):
             if not c:
                 die("No such object: " + i)
             nets = {k: {"IPAddress": v["ip"], "MacAddress": v.get("mac", "02:42:ac:11:00:02")} for k, v in c["networks"].items()}
-            print("|".join([json.dumps("/" + c["name"]), json.dumps(c["state"]), json.dumps(c["image"]), json.dumps(c.get("labels", {})), json.dumps(nets)]))
+            published = {k: [{"HostIp": "0.0.0.0", "HostPort": hp}] if hp else None for k, hp in c.get("ports", {}).items()}
+            exposed = {k: {} for k in c.get("exposed", [])} or None
+            print(json.dumps(["/" + c["name"], c["state"], c["image"], c.get("labels") or None, nets, published, exposed, c.get("mode", "bridge")]))
     elif cmd == "container" and args[1] == "inspect":
         if args[2] not in cts:
             die("No such container: " + args[2])
@@ -224,8 +266,16 @@ def docker(args, st):
             if a == "--label":
                 k, v = args[i + 1].split("=", 1)
                 labels[k] = v
+        ports, mounts = {}, {}
+        for i, a in enumerate(args):
+            if a == "-p":
+                hp, cp = args[i + 1].split(":")
+                ports[cp + "/tcp"] = hp
+            if a == "-v":
+                src, dst = args[i + 1].split(":")[:2]
+                mounts[dst] = src
         cts[name] = {"id": "%012x" % random.getrandbits(48), "name": name, "state": "running", "image": args[-1], "labels": labels,
-                     "networks": {"bridge": {"ip": "172.17.0.%d" % random.randint(2, 250)}}}
+                     "networks": {"bridge": {"ip": "172.17.0.%d" % random.randint(2, 250)}}, "ports": ports, "mounts": mounts}
         save(st)
         print(cts[name]["id"])
     elif cmd == "start":
@@ -237,7 +287,11 @@ def docker(args, st):
             dn["members"].pop(args[-1], None)
         save(st)
     elif cmd == "exec":
-        print("")
+        c = cts.get(args[1]) or die("No such container: " + args[1])
+        if args[2] == "nginx" and "-t" in args:
+            nginx_test(c, opt(args, "-c"))
+        else:
+            print("")
     elif cmd == "network":
         sub = args[1]
         if sub == "ls":

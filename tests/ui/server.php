@@ -23,8 +23,9 @@ $GLOBALS['var'] = ['csrf_token' => 'test-token'];
  .tab { display:none; padding: 16px 20px; } .tab.on { display:block; }
 </style></head><body>
 <div id="header">UNRAID · NUC-unraid</div>
-<div class="tabs"><button id="t1" class="on" onclick="show(1)">Topologie</button><button id="t2" onclick="show(2)">Réseaux et routeurs</button></div>
+<div class="tabs"><button id="t1" class="on" onclick="show(1)">Topologie</button><button id="t2" onclick="show(2)">Réseaux et routeurs</button><button id="t3" onclick="show(3)">Frontends</button></div>
 <div class="tab on" id="tab1"><?php $vmnet_page = 'topology'; include $src . '/include/page.php'; ?></div>
 <div class="tab" id="tab2"><?php $vmnet_page = 'manage'; include $src . '/include/page.php'; ?></div>
-<script>function show(n){[1,2].forEach(i=>{document.getElementById('tab'+i).classList.toggle('on',i===n);document.getElementById('t'+i).classList.toggle('on',i===n);});}</script>
+<div class="tab" id="tab3"><?php $vmnet_page = 'frontends'; include $src . '/include/page.php'; ?></div>
+<script>function show(n){[1,2,3].forEach(i=>{document.getElementById('tab'+i).classList.toggle('on',i===n);document.getElementById('t'+i).classList.toggle('on',i===n);});}</script>
 </body></html>

@@ -2,10 +2,11 @@
 
 Plugin Unraid (7.0 ou plus) pour créer et relier des réseaux virtuels entre vos VM et vos conteneurs Docker, avec une vue graphique.
 
-Il ajoute un menu **Réseaux VM** avec deux onglets :
+Il ajoute un menu **Réseaux VM** avec trois onglets :
 
-- **Topologie** : un schéma de vos VM, conteneurs, réseaux, routeurs et ponts Unraid. Pour relier deux éléments, glissez le **+** d'une VM, d'un conteneur ou d'un routeur jusqu'à un réseau. Cliquez sur un élément ou sur un lien pour voir ses détails et les actions possibles.
+- **Topologie** : un schéma de vos VM, conteneurs, réseaux, routeurs, frontends et ponts Unraid. Pour relier deux éléments, glissez le **+** d'une VM, d'un conteneur ou d'un routeur jusqu'à un réseau. Cliquez sur un élément ou sur un lien pour voir ses détails et les actions possibles.
 - **Réseaux et routeurs** : la même chose sous forme de tableaux.
+- **Frontends** : publier les applications des VM et des conteneurs sur le réseau local, comme avec un nginx, et voir les ports de chaque conteneur.
 
 ![Onglet Topologie](docs/topologie.png)
 
@@ -22,6 +23,8 @@ Il ajoute un menu **Réseaux VM** avec deux onglets :
 | VLAN | Les ponts VLAN d'Unraid (`br0.20`…) apparaissent automatiquement et peuvent être reliés aux VM et aux conteneurs. |
 | Docker ↔ VM | Un conteneur peut recevoir une interface dans le réseau d'une VM (IP choisie ou automatique dans une plage réservée). |
 | Routeur virtuel | Un petit conteneur (Alpine + dnsmasq + iptables) relié à plusieurs réseaux. Il route entre ces réseaux, fournit l'accès Internet (NAT) et, sur les réseaux « Niveau 2 », sert de passerelle, de serveur DHCP et de DNS. |
+| Frontends | Un proxy nginx publie une application d'une VM ou d'un conteneur sur un port d'Unraid. Il gère les noms de domaine, les chemins (`/films`, avec ou sans retrait du préfixe), HTTPS (certificat auto-signé), les cibles en HTTPS et le TCP brut (SSH, RDP…). Une zone permet d'ajouter sa propre configuration nginx. |
+| Ports des conteneurs | Ports publiés sur Unraid et ports seulement exposés, dans le schéma et dans les tableaux. Un clic sur un port crée un frontend. |
 | Thème | Clair ou sombre, selon le thème d'Unraid. |
 
 ## Installation
@@ -62,13 +65,47 @@ Tant qu'Unraid est connecté en Wi-Fi, `br0` n'a pas de câble : les VM ne peuve
 
 Depuis votre Mac, les VM d'un réseau NAT ne sont pas joignables directement. Passez par Unraid (VNC dans l'interface) ou utilisez un réseau « Routé » avec une route sur votre box.
 
+## Frontends (proxy nginx)
+
+![Onglet Frontends](docs/frontends.png)
+
+Un frontend rend une application joignable depuis votre réseau local, en passant par Unraid, même si elle tourne dans un réseau virtuel isolé.
+
+1. Onglet **Frontends** → **+ Frontend**. Vous pouvez aussi cliquer sur un port d'un conteneur, ou, dans la Topologie, glisser le **+** d'une VM ou d'un conteneur sur le nœud « Frontends ».
+2. Choisissez l'application et son port. Le plugin propose les ports déclarés par le conteneur, ainsi qu'un port libre sur Unraid.
+3. Facultatif :
+   - un **nom de domaine** (`jellyfin.lan`) : plusieurs applications peuvent alors partager un même port ;
+   - un **chemin** (`/films`) : le préfixe est retiré avant d'arriver à l'application, sauf si vous cochez « Transmettre le chemin » (pour les applications réglées avec une « base URL ») ;
+   - **HTTPS**.
+4. Un aperçu affiche l'adresse finale, par exemple `http://192.168.3.242:8096/`. Cliquez sur **Créer**.
+
+Exemples :
+
+| Adresse sur le réseau local | Vers |
+|---|---|
+| `http://192.168.3.242:8096/` | Jellyfin (conteneur) |
+| `http://ha.lan:8080/` et `http://nas.lan:8080/` | deux applications sur le même port, choisies par leur nom |
+| `http://192.168.3.242:8080/films/` | une application sous un chemin |
+| `192.168.3.242:2222` (TCP) | SSH d'une VM |
+
+À savoir :
+
+- **Le conteneur du proxy** : `vmnet-proxy`, construit à partir d'Alpine et de nginx. Il publie les ports choisis et rejoint tout seul les réseaux des VM dont il a besoin.
+- **Vérification avant application** : chaque modification est testée par `nginx -t`. En cas d'erreur, le message s'affiche dans le formulaire et l'ancienne configuration reste en service. Le bouton **Voir nginx.conf** affiche la configuration générée.
+- **Adresses qui changent** : quand une cible change d'adresse (conteneur redémarré, nouveau bail DHCP d'une VM), la configuration est mise à jour dans les 2 minutes par une tâche planifiée. Pour une VM, une IP fixe reste plus sûre.
+- **Ports déjà pris** : 80 et 443 sont utilisés par l'interface d'Unraid. Le plugin refuse un port déjà utilisé sur le serveur.
+- **Noms de domaine** : ils doivent pointer vers l'adresse d'Unraid, dans le DNS de votre box, d'un Pi-hole ou dans `/etc/hosts` de votre Mac.
+- **Certificat HTTPS** : il est auto-signé, donc le navigateur affiche un avertissement la première fois. Il est conservé sur la clé USB.
+- **Configuration avancée** (bouton **nginx avancé…**) : vos propres blocs `server` dans `http { }` ou `stream { }` (UDP compris). Déclarez les ports qu'ils utilisent dans « Ports à publier ».
+
 ## Comment ça marche
 
 - **Réseaux** : chaque réseau est un réseau libvirt (`virsh net-define`), donc il est aussi visible dans le menu VM d'Unraid. Le plugin ne touche ni à `default` ni à `br0`, sauf pour les réservations et le DNS de `default`.
 - **Réservations et DNS** : sur les réseaux NAT, Isolé et Routé, c'est le dnsmasq de libvirt qui s'en charge (`virsh net-update`), sans redémarrer le réseau. Sur un réseau « Niveau 2 », c'est le routeur virtuel relié.
 - **Conteneurs** : le plugin crée un réseau Docker `macvlan` nommé `vmnet-<réseau>` sur le pont du réseau (`virbrN`), puis y branche le conteneur avec `docker network connect --ip`. Le conteneur garde son réseau habituel pour Internet. La plage Docker (par défaut le dernier bloc du sous-réseau, ex. `.224/27`) est séparée de la plage DHCP pour éviter les conflits.
 - **Routeur virtuel** : conteneur `vmnet-router-rN`, construit localement à partir de `alpine:3.20`. Il faut Internet la première fois, pour télécharger l'image de base. Sa configuration est générée dans `/var/lib/vmnetworks/routers/rN/`, et le routeur la recharge tout seul quand elle change.
-- **Démarrage du serveur** : 20 secondes après le démarrage de l'array, le plugin redémarre les réseaux en démarrage auto, relance les routeurs et rebranche les conteneurs. Le bouton **Réappliquer** fait la même chose à la demande.
+- **Démarrage du serveur** : 20 secondes après le démarrage de l'array, le plugin redémarre les réseaux en démarrage auto, relance les routeurs et le proxy, puis rebranche les conteneurs. Le bouton **Réappliquer** fait la même chose à la demande.
+- **Mises à jour** : les images du routeur et du proxy portent une empreinte de leur contenu. Après une mise à jour du plugin qui les modifie, elles sont reconstruites et les conteneurs recréés automatiquement.
 
 ## Limites connues
 
@@ -91,7 +128,7 @@ Utilisez **Plugins → Désinstaller**, ou cette commande :
 plugin remove vmnetworks.plg
 ```
 
-Les routeurs sont supprimés. Les réseaux libvirt et la configuration (`/boot/config/plugins/vmnetworks/`) sont conservés, pour ne pas casser vos VM. Supprimez les réseaux dans l'interface avant de désinstaller si vous n'en voulez plus.
+Les routeurs et le proxy sont supprimés. Les réseaux libvirt et la configuration (`/boot/config/plugins/vmnetworks/`) sont conservés, pour ne pas casser vos VM. Supprimez les réseaux dans l'interface avant de désinstaller si vous n'en voulez plus.
 
 ## Dépannage
 
@@ -101,6 +138,8 @@ Les routeurs sont supprimés. Les réseaux libvirt et la configuration (`/boot/c
 | Voir les réseaux Docker du plugin | `docker network ls --filter label=vmnetworks.net` |
 | Lire le journal du plugin | `grep vmnetworks /var/log/syslog` |
 | Lire le journal d'un routeur | `docker logs vmnet-router-r1` |
+| Lire le journal du proxy des frontends | `docker logs vmnet-proxy` |
+| Voir la configuration nginx en service | `cat /var/lib/vmnetworks/proxy/nginx.conf` |
 | Voir les baux DHCP d'un routeur | `docker exec vmnet-router-r1 cat /tmp/dnsmasq.leases` |
 | Tout réappliquer à la main | `php /usr/local/emhttp/plugins/vmnetworks/scripts/apply.php` |
 
@@ -112,7 +151,8 @@ La configuration du plugin est dans `/boot/config/plugins/vmnetworks/config.json
 vmnetworks.plg       le plugin à installer (généré par build.py, ne pas modifier à la main)
 src/                 sources du plugin (pages Unraid, PHP, JS, CSS, routeur)
 build.py             génère vmnetworks.plg (tous les fichiers intégrés)
-tests/run.sh         scénario de bout en bout de la bibliothèque PHP (virsh/docker/ip simulés)
+tests/run.sh         scénarios de bout en bout (réseaux, routeurs, frontends) avec virsh/docker/ip simulés
+                     et un vrai « nginx -t » pour valider les configurations (apt install nginx libnginx-mod-stream)
 tests/ui/            test de l'interface dans Chrome sans écran (puppeteer-core)
 ```
 

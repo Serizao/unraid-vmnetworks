@@ -139,9 +139,10 @@
     const ctSel = h('select', { class: 'vmnet-select-sm' }, h('option', { value: '' }, 'Conteneur…'), cts.map(c => h('option', { value: c.id }, c.name)));
     const ctBox = !st.services.docker ? h('p', { class: 'vmnet-muted' }, 'Docker est arrêté.') : h('div', null,
       linkedCts.length ? h('table', { class: 'vmnet-table' },
-        h('thead', null, h('tr', null, h('th', null, 'Conteneur'), h('th', null, 'État'), h('th', null, 'Réseaux des VM'))),
+        h('thead', null, h('tr', null, h('th', null, 'Conteneur'), h('th', null, 'État'), h('th', null, 'Ports'), h('th', null, 'Réseaux des VM'))),
         h('tbody', null, linkedCts.map(c => h('tr', null, h('td', null, h('strong', null, c.name)),
           h('td', null, c.state === 'running' ? badge('en marche', 'vmnet-on') : badge(c.state, 'vmnet-off')),
+          h('td', null, V.portChips(c)),
           h('td', null, c.links.map(l => h('div', { class: 'vmnet-iface' }, V.targetLabel(l.target), ' ', h('span', { class: 'vmnet-mono vmnet-muted' }, l.ip || 'auto'),
             l.connected ? null : badge('à rebrancher', 'vmnet-warn'), ' ',
             h('button', { type: 'button', class: 'vmnet-link-btn vmnet-danger-text', onclick: () => V.act.unlinkCt(c, l) }, 'retirer')))))))) :

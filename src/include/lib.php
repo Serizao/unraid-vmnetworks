@@ -17,10 +17,11 @@ define('VMN_PLUGIN_DIR', getenv('VMNET_PLUGIN_DIR') ?: '/usr/local/emhttp/plugin
 define('VMN_LIBVIRT_STATUS_DIR', getenv('VMNET_LIBVIRT_STATUS_DIR') ?: '/var/lib/libvirt/dnsmasq');
 define('VMN_SYS_NET', getenv('VMNET_SYS_NET') ?: '/sys/class/net');
 define('VMN_DOCKER_AUTOSTART', getenv('VMNET_DOCKER_AUTOSTART') ?: '/var/lib/docker/unraid-autostart');
-define('VMN_ROUTER_IMAGE', 'vmnetworks-router:1');
 define('VMN_DOCKER_PREFIX', 'vmnet-');
 define('VMN_ROUTER_PREFIX', 'vmnet-router-');
 define('VMN_SYSTEM_NETS', ['default']);
+define('VMN_PROXY_NAME', 'vmnet-proxy');
+define('VMN_PROC_NET', getenv('VMNET_PROC_NET') ?: '/proc/net');
 
 /* ------------------------------------------------------------------ */
 /* Utilitaires                                                         */
@@ -64,7 +65,7 @@ function vmn_tmpfile(string $content): string {
 /* ------------------------------------------------------------------ */
 
 function vmn_cfg_default(): array {
-  return ['version' => 1, 'layout' => [], 'networks' => [], 'docker_links' => [], 'routers' => []];
+  return ['version' => 1, 'layout' => [], 'networks' => [], 'docker_links' => [], 'routers' => [], 'proxy' => vmn_proxy_default()];
 }
 
 function vmn_cfg_load(): array {
@@ -73,9 +74,11 @@ function vmn_cfg_load(): array {
     $j = json_decode((string)file_get_contents(VMN_CFG_FILE), true);
     if (is_array($j)) $cfg = array_replace($cfg, $j);
   }
-  foreach (['layout', 'networks', 'docker_links', 'routers'] as $k) {
+  foreach (['layout', 'networks', 'docker_links', 'routers', 'proxy'] as $k) {
     if (!is_array($cfg[$k] ?? null)) $cfg[$k] = [];
   }
+  $cfg['proxy'] = array_replace(vmn_proxy_default(), $cfg['proxy']);
+  foreach (['rules', 'joins'] as $k) if (!is_array($cfg['proxy'][$k])) $cfg['proxy'][$k] = [];
   return $cfg;
 }
 
@@ -494,30 +497,53 @@ function vmn_docker_ok(): bool {
   return $ok;
 }
 
-/** Liste des conteneurs avec leurs réseaux Docker. */
+/** Liste des conteneurs avec leurs réseaux Docker et leurs ports. */
 function vmn_containers(): array {
   if (!vmn_docker_ok()) return [];
   $out = vmn_run(['docker', 'ps', '-a', '--format', '{{.ID}}'], $rc);
   if ($rc !== 0) return [];
   $ids = vmn_lines($out);
   if (!$ids) return [];
-  $fmt = '{{json .Name}}|{{json .State.Status}}|{{json .Config.Image}}|{{json .Config.Labels}}|{{json .NetworkSettings.Networks}}';
+  // Une ligne JSON par conteneur : robuste même si un nom ou une étiquette contient un séparateur.
+  $fmt = '[{{json .Name}},{{json .State.Status}},{{json .Config.Image}},{{json .Config.Labels}},{{json .NetworkSettings.Networks}},'
+       . '{{json .NetworkSettings.Ports}},{{json .Config.ExposedPorts}},{{json .HostConfig.NetworkMode}}]';
   $out = vmn_run(array_merge(['docker', 'inspect', '--format', $fmt], $ids), $rc);
   $r = [];
   foreach (explode("\n", $out) as $l) {
-    $parts = explode('|', $l, 5);
-    if (count($parts) < 5) continue;
-    $name = ltrim((string)json_decode($parts[0]), '/');
+    $j = json_decode($l, true);
+    if (!is_array($j) || count($j) < 8) continue;
+    $name = ltrim((string)$j[0], '/');
     $nets = [];
-    foreach ((array)json_decode($parts[4], true) as $nn => $nv) {
+    foreach ((array)$j[4] as $nn => $nv) {
       $nets[$nn] = ['ip' => $nv['IPAddress'] ?? '', 'mac' => strtolower($nv['MacAddress'] ?? '')];
     }
-    $labels = (array)json_decode($parts[3], true);
-    $r[$name] = ['name' => $name, 'state' => (string)json_decode($parts[1]), 'image' => (string)json_decode($parts[2]),
-                 'router' => $labels['vmnetworks.router'] ?? '', 'networks' => $nets];
+    $labels = (array)$j[3];
+    $mode = (string)$j[7];
+    $r[$name] = ['name' => $name, 'state' => (string)$j[1], 'image' => (string)$j[2],
+                 'router' => $labels['vmnetworks.router'] ?? '', 'proxy' => isset($labels['vmnetworks.proxy']),
+                 'network_mode' => $mode, 'networks' => $nets,
+                 'ports' => vmn_parse_ports((array)$j[5], (array)$j[6], $mode === 'host')];
   }
   ksort($r, SORT_NATURAL | SORT_FLAG_CASE);
   return $r;
+}
+
+/**
+ * Ports d'un conteneur : publiés sur Unraid (NetworkSettings.Ports) et seulement exposés (Config.ExposedPorts).
+ * Renvoie [{port, proto, host_port}] ; host_port vide = port joignable seulement depuis les réseaux du conteneur.
+ */
+function vmn_parse_ports(array $published, array $exposed, bool $hostMode): array {
+  $list = [];
+  foreach (array_unique(array_merge(array_keys($published), array_keys($exposed))) as $key) {
+    if (!preg_match('#^(\d+)/(tcp|udp|sctp)$#', (string)$key, $m)) continue;
+    $hp = '';
+    foreach ((array)($published[$key] ?? []) as $b) if (!empty($b['HostPort'])) { $hp = (string)$b['HostPort']; break; }
+    if ($hostMode) $hp = $m[1];
+    $list[] = ['port' => (int)$m[1], 'proto' => $m[2], 'host_port' => $hp];
+  }
+  // Ports publiés d'abord, puis TCP, puis par numéro : les plus utiles en tête.
+  usort($list, fn($a, $b) => [$a['host_port'] === '', $a['proto'] !== 'tcp', $a['port']] <=> [$b['host_port'] === '', $b['proto'] !== 'tcp', $b['port']]);
+  return $list;
 }
 
 function vmn_docker_net_exists(string $dn): bool {
@@ -1116,6 +1142,7 @@ function vmn_taken_ips(array $n, array $cfg): array {
   foreach ($n['dhcp']['hosts'] as $h) $t[] = $h['ip'];
   foreach ($cfg['docker_links']['net:' . $n['name']] ?? [] as $ip) $t[] = $ip;
   foreach ($cfg['routers'] as $rt) if (isset($rt['links'][$n['name']])) $t[] = $rt['links'][$n['name']];
+  if (!empty($cfg['proxy']['joins'][$n['name']])) $t[] = $cfg['proxy']['joins'][$n['name']];
   if (vmn_docker_ok()) foreach (vmn_docker_used_ips(VMN_DOCKER_PREFIX . $n['name']) as $ip) $t[] = $ip;
   return array_values(array_filter(array_unique($t)));
 }
@@ -1138,6 +1165,7 @@ function vmn_link_container(string $container, string $target, string $ip = ''):
   $cts = vmn_containers();
   if (!isset($cts[$container])) throw new VmnError("Conteneur introuvable : $container");
   if ($cts[$container]['router'] !== '') throw new VmnError("Utilisez les réglages du routeur pour le relier.");
+  if ($cts[$container]['proxy']) throw new VmnError("Le proxy des frontends rejoint tout seul les réseaux dont il a besoin.");
   if (str_starts_with($target, 'br:')) {
     // Pont de l'hôte (br0, VLAN) : on utilise le réseau Docker personnalisé créé par Unraid.
     $br = substr($target, 3);
@@ -1192,10 +1220,24 @@ function vmn_router_dir(string $id): string {
   return VMN_RUN_DIR . '/routers/' . $id;
 }
 
+/**
+ * Nom d'image versionné par le contenu (Dockerfile + entrypoint) : après une mise à jour du plugin
+ * qui modifie le routeur ou le proxy, une nouvelle image est construite et les conteneurs recréés.
+ */
+function vmn_image(string $kind): string {
+  static $tags = [];
+  if (!isset($tags[$kind])) {
+    $dir = VMN_PLUGIN_DIR . '/' . $kind;
+    $sum = md5((string)@file_get_contents("$dir/Dockerfile") . "\0" . (string)@file_get_contents("$dir/entrypoint.sh"));
+    $tags[$kind] = "vmnetworks-$kind:" . substr($sum, 0, 10);
+  }
+  return $tags[$kind];
+}
+
 function vmn_ensure_router_image(): void {
-  vmn_run(['docker', 'image', 'inspect', VMN_ROUTER_IMAGE], $rc);
+  vmn_run(['docker', 'image', 'inspect', vmn_image('router')], $rc);
   if ($rc === 0) return;
-  vmn_must(['docker', 'build', '-t', VMN_ROUTER_IMAGE, VMN_PLUGIN_DIR . '/router'],
+  vmn_must(['docker', 'build', '-t', vmn_image('router'), VMN_PLUGIN_DIR . '/router'],
     "Construction de l'image du routeur (Internet nécessaire la première fois)");
 }
 
@@ -1262,12 +1304,23 @@ function vmn_regen_routers_for(string $net, array $cfg): void {
 
 function vmn_router_run(string $id): void {
   $name = VMN_ROUTER_PREFIX . $id;
-  vmn_run(['docker', 'container', 'inspect', $name], $rc);
-  if ($rc === 0) { vmn_run(['docker', 'start', $name]); return; }
+  $c = vmn_containers()[$name] ?? null;
+  if ($c && $c['image'] === vmn_image('router')) {
+    if ($c['state'] !== 'running') vmn_run(['docker', 'start', $name]);
+    return;
+  }
+  if ($c) vmn_run(['docker', 'rm', '-f', $name]); // image d'une ancienne version du plugin
   vmn_must(['docker', 'run', '-d', '--name', $name, '--hostname', $name, '--restart', 'unless-stopped',
             '--cap-add', 'NET_ADMIN', '--cap-add', 'NET_RAW', '--sysctl', 'net.ipv4.ip_forward=1',
-            '-v', vmn_router_dir($id) . ':/config:ro', '--label', 'vmnetworks.router=' . $id, VMN_ROUTER_IMAGE],
+            '-v', vmn_router_dir($id) . ':/config:ro', '--label', 'vmnetworks.router=' . $id, vmn_image('router')],
     "Démarrage du routeur");
+  if ($c) {
+    // Recréé : on le rebranche sur ses réseaux.
+    $cfg = vmn_cfg_load();
+    foreach ($cfg['routers'][$id]['links'] ?? [] as $net => $ip) {
+      vmn_run(['docker', 'network', 'connect', '--ip', $ip, VMN_DOCKER_PREFIX . $net, $name]);
+    }
+  }
 }
 
 function vmn_create_router(array $in): array {
@@ -1373,7 +1426,7 @@ function vmn_save_layout(array $layout): array {
   $cfg = vmn_cfg_load();
   $clean = [];
   foreach ($layout as $k => $pos) {
-    if (!is_string($k) || strlen($k) > 160 || !preg_match('/^(net|br|vm|ct|rt|uplink)(:|$)/', $k)) continue;
+    if (!is_string($k) || strlen($k) > 160 || !preg_match('/^(net|br|vm|ct|rt|px|uplink)(:|$)/', $k)) continue;
     if (!is_array($pos) || !is_numeric($pos['x'] ?? null) || !is_numeric($pos['y'] ?? null)) continue;
     $clean[$k] = ['x' => round((float)$pos['x'], 1), 'y' => round((float)$pos['y'], 1)];
   }
@@ -1386,8 +1439,11 @@ function vmn_save_layout(array $layout): array {
 /* État complet pour l'interface                                        */
 /* ------------------------------------------------------------------ */
 
-function vmn_state(): array {
-  $cfg = vmn_cfg_load();
+/**
+ * Inventaire complet : réseaux (avec baux), ponts de l'hôte, VM (cartes + IP connues), conteneurs bruts.
+ * Utilisé par l'interface et par le proxy (pour trouver l'adresse des cibles).
+ */
+function vmn_collect(array $cfg): array {
   $libvirt = vmn_libvirt_ok();
   $docker = vmn_docker_ok();
   $nets = $libvirt ? vmn_networks($cfg) : [];
@@ -1421,14 +1477,30 @@ function vmn_state(): array {
                  'ip' => $ips[$if['mac']] ?? ($leasesByMac[$if['mac']] ?? ($reservedByMac[$if['mac']] ?? '')),
                  'reserved' => $reservedByMac[$if['mac']] ?? ''];
     }
-    $vms[] = ['id' => 'vm:' . $vm, 'name' => $vm, 'state' => $state, 'ifaces' => $list];
+    $vms[$vm] = ['id' => 'vm:' . $vm, 'name' => $vm, 'state' => $state, 'ifaces' => $list];
   }
+  return ['libvirt' => $libvirt, 'docker' => $docker, 'nets' => $nets, 'hostBridges' => $hostBridges,
+          'vms' => $vms, 'cts' => $docker ? vmn_containers() : []];
+}
 
+/** Adresse IPv4 de la sortie Internet d'Unraid (ex. 192.168.3.242/24). */
+function vmn_uplink(): array {
+  $route = vmn_default_route();
+  $addrs = vmn_host_addrs();
+  $a = $route['dev'] !== '' ? ($addrs[$route['dev']][0] ?? null) : null;
+  return ['id' => 'uplink', 'dev' => $route['dev'], 'gw' => $route['gw'], 'ip' => $a ? $a['ip'] . '/' . $a['prefix'] : '',
+          'wifi' => $route['dev'] !== '' && is_dir(VMN_SYS_NET . '/' . $route['dev'] . '/wireless')];
+}
+
+function vmn_state(): array {
+  $cfg = vmn_cfg_load();
+  $col = vmn_collect($cfg);
+  $nets = $col['nets'];
+  $cts = $col['cts'];
   $containers = [];
   $routers = [];
-  $cts = $docker ? vmn_containers() : [];
   foreach ($cts as $name => $c) {
-    if ($c['router'] !== '') continue;
+    if ($c['router'] !== '' || $c['proxy']) continue;
     $links = [];
     foreach ($cfg['docker_links'] as $target => $members) {
       if (array_key_exists($name, $members)) {
@@ -1438,7 +1510,8 @@ function vmn_state(): array {
       }
     }
     $containers[] = ['id' => 'ct:' . $name, 'name' => $name, 'state' => $c['state'], 'image' => $c['image'],
-                     'docker_networks' => array_keys($c['networks']), 'links' => $links];
+                     'docker_networks' => array_keys($c['networks']), 'network_mode' => $c['network_mode'],
+                     'ports' => $c['ports'], 'links' => $links];
   }
   foreach ($cfg['routers'] as $id => $rt) {
     $c = $cts[VMN_ROUTER_PREFIX . $id] ?? null;
@@ -1452,18 +1525,16 @@ function vmn_state(): array {
                   'nat' => !empty($rt['nat']), 'forward' => !empty($rt['forward']),
                   'state' => $c['state'] ?? 'absent', 'links' => $links];
   }
-  $route = vmn_default_route();
-  $addrs = vmn_host_addrs();
-  $uplinkIp = $route['dev'] !== '' ? (($addrs[$route['dev']][0]['ip'] ?? '') . (isset($addrs[$route['dev']][0]) ? '/' . $addrs[$route['dev']][0]['prefix'] : '')) : '';
+  $uplink = vmn_uplink();
   return [
-    'services' => ['libvirt' => $libvirt, 'docker' => $docker],
-    'uplink' => ['id' => 'uplink', 'dev' => $route['dev'], 'gw' => $route['gw'], 'ip' => $uplinkIp,
-                 'wifi' => $route['dev'] !== '' && is_dir(VMN_SYS_NET . '/' . $route['dev'] . '/wireless')],
+    'services' => ['libvirt' => $col['libvirt'], 'docker' => $col['docker']],
+    'uplink' => $uplink,
     'networks' => array_values($nets),
-    'bridges' => array_map(fn($b) => $b + ['id' => 'br:' . $b['name'], 'uplink' => $b['name'] === $route['dev']], $hostBridges),
-    'vms' => $vms,
+    'bridges' => array_map(fn($b) => $b + ['id' => 'br:' . $b['name'], 'uplink' => $b['name'] === $uplink['dev']], $col['hostBridges']),
+    'vms' => array_values($col['vms']),
     'containers' => $containers,
     'routers' => $routers,
+    'proxy' => vmn_proxy_state($cfg, $col, $uplink),
     'layout' => (object)$cfg['layout'],
   ];
 }
@@ -1525,5 +1596,16 @@ function vmn_reapply(): array {
       } catch (VmnError $e) { $report[] = "conteneur $ct : " . $e->getMessage(); }
     }
   }
+  // Frontends : le proxy est recréé si besoin et sa configuration suit les nouvelles adresses.
+  if ($cfg['proxy']['rules']) {
+    try {
+      $pc = vmn_cfg_load();
+      $res = vmn_proxy_apply($pc);
+      vmn_cfg_save($pc);
+      foreach ($res['report'] as $l) $report[] = "proxy : $l";
+    } catch (VmnError $e) { $report[] = 'proxy : ' . $e->getMessage(); }
+  }
   return $report;
 }
+
+require_once __DIR__ . '/proxy.php';

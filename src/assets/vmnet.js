@@ -132,6 +132,7 @@
   VMNet.find = function (id) {
     const st = VMNet.state || {};
     if (id === 'uplink') return { kind: 'uplink', obj: st.uplink };
+    if (id === 'px') return { kind: 'px', obj: st.proxy };
     const [kind] = id.split(':');
     const lists = { net: st.networks, br: st.bridges, vm: st.vms, ct: st.containers, rt: st.routers };
     const obj = (lists[kind] || []).find(o => o.id === id);
@@ -189,7 +190,7 @@
       overlay.addEventListener('mousedown', e => { if (e.target === overlay) close(null); });
       document.addEventListener('keydown', onKey);
       document.body.appendChild(overlay);
-      const first = box.querySelector('input:not([type=checkbox]):not([disabled]), select');
+      const first = box.querySelector('input:not([type=checkbox]):not([disabled]), select, textarea');
       if (first) setTimeout(() => first.focus(), 30);
     });
   };
@@ -202,20 +203,31 @@
   };
 
   /**
-   * Formulaire générique. fields : [{name,label,type,value,options,placeholder,help,show(values),disabled}]
+   * Formulaire générique. fields : [{name,label,type,value,options,placeholder,help,show(values),disabled,rows}]
+   * type : text (défaut), select, checkbox, textarea, info.
    * Renvoie les valeurs saisies ou null si annulé. validate(values) peut renvoyer un message d'erreur.
+   * change(values, ui) est appelé à chaque saisie ; ui.set(nom, valeur), ui.help(nom, texte), ui.placeholder(nom, texte).
+   * send(values) => [action, données, message] envoie au serveur sans fermer le formulaire en cas d'erreur.
    */
-  VMNet.form = function ({ title, intro, fields, submit, validate, wide, send }) {
+  VMNet.form = function ({ title, intro, fields, submit, validate, wide, send, change }) {
     let sending = false;
     const inputs = {};
     const rows = {};
+    const helps = {};
     const err = h('div', { class: 'vmnet-form-error' });
     const values = () => {
       const v = {};
-      for (const [k, el] of Object.entries(inputs)) v[k] = el.type === 'checkbox' ? el.checked : el.value.trim();
+      for (const [k, el] of Object.entries(inputs)) v[k] = el.type === 'checkbox' ? el.checked : (el.tagName === 'TEXTAREA' ? el.value : el.value.trim());
       return v;
     };
+    const ui = {
+      set: (k, val) => { if (!inputs[k]) return; if (inputs[k].type === 'checkbox') inputs[k].checked = !!val; else inputs[k].value = val; },
+      help: (k, txt) => { if (helps[k]) helps[k].textContent = txt || ''; },
+      placeholder: (k, txt) => { if (inputs[k]) inputs[k].placeholder = txt || ''; }
+    };
+    let changing = false;
     const refreshVisibility = () => {
+      if (change && !changing) { changing = true; try { change(values(), ui); } finally { changing = false; } }
       const v = values();
       for (const f of fields) if (f.show) rows[f.name].style.display = f.show(v) ? '' : 'none';
     };
@@ -232,15 +244,19 @@
             f.options.map(o => h('option', { value: o.value, selected: String(o.value) === String(f.value) }, o.label)));
         } else if (f.type === 'checkbox') {
           input = h('input', { type: 'checkbox', name: f.name, checked: !!f.value, disabled: f.disabled });
+        } else if (f.type === 'textarea') {
+          input = h('textarea', { name: f.name, rows: f.rows || 8, placeholder: f.placeholder || '', spellcheck: 'false', class: 'vmnet-code', wrap: 'off' });
+          input.value = f.value ?? '';
         } else {
           input = h('input', { type: 'text', name: f.name, value: f.value ?? '', placeholder: f.placeholder || '', disabled: f.disabled, autocomplete: 'off', spellcheck: 'false' });
         }
         inputs[f.name] = input;
         input.addEventListener('change', refreshVisibility);
         input.addEventListener('input', refreshVisibility);
+        helps[f.name] = h('small', null, f.help || '');
         const row = f.type === 'checkbox'
-          ? h('label', { class: 'vmnet-row vmnet-row-check' }, input, h('span', null, f.label), f.help ? h('small', null, f.help) : null)
-          : h('label', { class: 'vmnet-row' }, h('span', { class: 'vmnet-lbl' }, f.label), input, f.help ? h('small', null, f.help) : null);
+          ? h('label', { class: 'vmnet-row vmnet-row-check' }, input, h('span', null, f.label), helps[f.name])
+          : h('label', { class: 'vmnet-row' + (f.type === 'textarea' ? ' vmnet-row-wide' : '') }, h('span', { class: 'vmnet-lbl' }, f.label), input, helps[f.name]);
         rows[f.name] = row;
         return row;
       }),
@@ -504,6 +520,196 @@
       return v || null;
     }
     return null;
+  };
+
+  /* ---------------- Frontends (proxy nginx) ---------------- */
+
+  /** Ports d'un conteneur en texte court : « 8096, 8088→80, 1900/udp ». */
+  VMNet.portsText = function (c, max) {
+    const list = (c.ports || []).map(p =>
+      (p.host_port && p.host_port !== String(p.port) ? p.host_port + '→' : '') + p.port + (p.proto !== 'tcp' ? '/' + p.proto : ''));
+    if (max && list.length > max) return list.slice(0, max).join(', ') + ' +' + (list.length - max);
+    return list.join(', ');
+  };
+
+  /** Pastilles des ports d'un conteneur ; un clic sur un port TCP ouvre la création d'un frontend. */
+  VMNet.portChips = function (c) {
+    const hostIp = ((VMNet.state || {}).proxy || {}).host_ip || 'Unraid';
+    if (!c.ports || !c.ports.length) {
+      return h('span', { class: 'vmnet-muted' }, c.network_mode === 'host' ? 'réseau de l’hôte (aucun port déclaré)' : 'aucun port déclaré');
+    }
+    return h('span', { class: 'vmnet-ports' }, c.ports.map(p => {
+      const pub = p.host_port !== '';
+      return h('button', {
+        type: 'button', class: 'vmnet-port' + (pub ? ' vmnet-port-pub' : ''), disabled: p.proto !== 'tcp',
+        title: (pub ? `Publié par Docker : ${hostIp}:${p.host_port}` : 'Port interne, non publié sur Unraid') + (p.proto === 'tcp' ? ' — cliquer pour créer un frontend' : ''),
+        onclick: () => VMNet.dlg.frontend(null, { target: 'ct:' + c.name, target_port: p.port })
+      }, String(p.port) + (p.proto !== 'tcp' ? '/' + p.proto : ''),
+        pub ? h('span', { class: 'vmnet-port-host' }, p.host_port === String(p.port) ? ' ⇢ Unraid' : ' ⇢ ' + p.host_port) : null);
+    }));
+  };
+
+  VMNet.frontendTarget = r => r.target === 'ip' ? r.target_ip : r.target.slice(3);
+
+  /** Adresse d'accès calculée côté interface (aperçu du formulaire). */
+  function frontendUrl(v, hostIp) {
+    const listen = parseInt(v.listen, 10);
+    if (!listen) return '';
+    if (v.type === 'tcp') return hostIp + ':' + listen;
+    let host = (v.domain || '').trim().split(/[\s,;]+/)[0] || hostIp;
+    if (host.startsWith('*.')) host = 'app' + host.slice(1);
+    const scheme = v.https ? 'https' : 'http';
+    const port = (scheme === 'http' && listen === 80) || (scheme === 'https' && listen === 443) ? '' : ':' + listen;
+    let path = (v.path || '/').trim();
+    if (!path.startsWith('/')) path = '/' + path;
+    if (path !== '/') path = path.replace(/\/+$/, '') + '/';
+    return scheme + '://' + host + port + path;
+  }
+
+  function suggestListen(st, want, exceptId) {
+    const p = st.proxy || {};
+    const busy = new Set((p.busy_ports || []).map(Number));
+    (p.rules || []).forEach(r => { if (r.id !== exceptId && r.enabled) busy.add(+r.listen); });
+    String(p.extra_ports || '').split(/[\s,;]+/).forEach(x => { if (x) busy.add(+x); });
+    const cands = [];
+    if (+want > 1024) cands.push(+want);
+    for (let i = 8080; i < 9000; i++) cands.push(i);
+    return cands.find(x => !busy.has(x)) || '';
+  }
+
+  VMNet.dlg.frontend = async function (existing, preset) {
+    const st = VMNet.state || {};
+    const p = st.proxy || {};
+    if (!p.available) { VMNet.toast('Les frontends utilisent Docker : activez Docker dans Unraid.', 'error'); return null; }
+    const e = existing || null;
+    const pre = preset || {};
+    const cts = st.containers || [];
+    const vms = st.vms || [];
+    const ctOf = t => cts.find(c => 'ct:' + c.name === t);
+    const firstPort = t => {
+      const c = ctOf(t);
+      const tcp = c && (c.ports.find(x => x.proto === 'tcp' && x.host_port) || c.ports.find(x => x.proto === 'tcp'));
+      return tcp ? String(tcp.port) : '';
+    };
+    const portsHelp = t => {
+      const c = ctOf(t);
+      if (c) return c.ports.length ? 'Ports du conteneur : ' + VMNet.portsText(c) + '.' : 'Ce conteneur n’annonce aucun port : indiquez celui de l’application.';
+      if (t && t.startsWith('vm:')) return 'Port de l’application dans la VM (ex. 80, 3389, 22).';
+      return '';
+    };
+    const targetOpts = [{ value: '', label: 'Choisir…' }]
+      .concat(cts.map(c => ({ value: 'ct:' + c.name, label: '📦 ' + c.name + (c.ports.length ? '  (' + VMNet.portsText(c, 4) + ')' : '') })))
+      .concat(vms.map(v => ({ value: 'vm:' + v.name, label: '🖥 ' + v.name })))
+      .concat([{ value: 'ip', label: 'Autre adresse IP…' }]);
+    const target0 = e ? e.target : (pre.target || '');
+    const tport0 = e ? String(e.target_port) : String(pre.target_port || firstPort(target0) || '');
+    let lastTarget = target0;
+    let lastTport = tport0;
+    let listenTouched = !!e;
+    let autoListen = e ? String(e.listen) : String(suggestListen(st, tport0));
+    const preview = h('div', { class: 'vmnet-preview' });
+    const v = await VMNet.form({
+      title: e ? `Frontend « ${e.name} »` : 'Nouveau frontend',
+      wide: true,
+      intro: `Rend une application d’une VM ou d’un conteneur joignable depuis votre réseau local, en passant par Unraid (${p.host_ip}).`,
+      fields: [
+        { name: 'name', label: 'Nom', value: e ? e.name : (pre.name || (target0 ? target0.slice(3) : '')), placeholder: 'Jellyfin' },
+        { name: 'target', label: 'Application', type: 'select', value: target0, options: targetOpts },
+        { name: 'target_ip', label: 'Adresse IP de la cible', value: e ? e.target_ip : '', placeholder: '10.10.10.20', show: v => v.target === 'ip' },
+        { name: 'target_port', label: 'Port de l’application', value: tport0, placeholder: '8096', help: portsHelp(target0) },
+        { name: 'type', label: 'Type', type: 'select', value: e ? e.type : 'http', options: [
+          { value: 'http', label: 'Site web (HTTP) — noms de domaine, chemins, HTTPS' },
+          { value: 'tcp', label: 'TCP brut — SSH, RDP, base de données, serveur de jeu…' }] },
+        { name: 'listen', label: 'Port sur Unraid', value: autoListen, placeholder: '8080',
+          help: 'Le port à ouvrir depuis le réseau local. 80 et 443 sont pris par l’interface d’Unraid.' },
+        { name: 'domain', label: 'Nom(s) de domaine', value: e ? e.domain : '', placeholder: 'facultatif — ex. jellyfin.lan', show: v => v.type === 'http',
+          help: `Vide : accès par l’adresse d’Unraid. Avec un nom, déclarez-le vers ${p.host_ip} dans le DNS de votre box (ou dans /etc/hosts). Plusieurs noms : séparés par des espaces ; « *.lan » accepte tous les sous-domaines.` },
+        { name: 'path', label: 'Chemin', value: e ? e.path : '/', placeholder: '/', show: v => v.type === 'http',
+          help: 'Ex. « /films » : plusieurs applications peuvent partager un même port et un même nom, chacune sous son chemin.' },
+        { name: 'keep_path', label: 'Transmettre le chemin à l’application (sinon il est retiré avant de lui parvenir)', type: 'checkbox', value: e ? e.keep_path : false,
+          show: v => v.type === 'http' && v.path && v.path !== '/', help: 'À cocher si l’application est réglée pour fonctionner sous ce chemin (option « base URL »).' },
+        { name: 'https', label: 'HTTPS (certificat auto-signé : le navigateur affichera un avertissement)', type: 'checkbox', value: e ? e.https : false, show: v => v.type === 'http' },
+        { name: 'target_https', label: 'L’application elle-même écoute en HTTPS', type: 'checkbox', value: e ? e.target_https : false, show: v => v.type === 'http' },
+        { name: 'enabled', label: 'Actif', type: 'checkbox', value: e ? e.enabled : true },
+        { name: 'preview', type: 'info', value: preview }
+      ],
+      change: (v, ui) => {
+        if (v.target !== lastTarget) {
+          const fp = firstPort(v.target);
+          if (fp) { ui.set('target_port', fp); v.target_port = fp; }
+          if (!e && v.target && v.target !== 'ip' && (!v.name || v.name === lastTarget.slice(3))) ui.set('name', v.target.slice(3));
+          lastTarget = v.target;
+        }
+        if (v.listen !== autoListen) listenTouched = true;
+        if (!listenTouched && v.target_port !== lastTport) {
+          autoListen = String(suggestListen(st, v.target_port));
+          ui.set('listen', autoListen);
+          v.listen = autoListen;
+        }
+        lastTport = v.target_port;
+        ui.help('target_port', portsHelp(v.target));
+        const url = frontendUrl(v, p.host_ip);
+        const to = v.target ? (v.target === 'ip' ? (v.target_ip || '?') : v.target.slice(3)) + ':' + (v.target_port || '?') : '?';
+        preview.replaceChildren(h('span', { class: 'vmnet-muted' }, 'Accès : '), h('strong', { class: 'vmnet-mono' }, url || '—'), h('span', { class: 'vmnet-muted' }, '  →  ' + to));
+      },
+      validate: v => {
+        if (!v.name) return 'Donnez un nom.';
+        if (!v.target) return 'Choisissez l’application à exposer.';
+        if (v.target === 'ip' && ip2n(v.target_ip) === null) return 'Adresse IP de la cible invalide.';
+        if (!/^\d{1,5}$/.test(v.target_port) || +v.target_port < 1 || +v.target_port > 65535) return 'Port de l’application invalide.';
+        if (!/^\d{1,5}$/.test(v.listen) || +v.listen < 1 || +v.listen > 65535) return 'Port sur Unraid invalide.';
+        if (v.enabled && (p.busy_ports || []).includes(+v.listen) && !(e && +e.listen === +v.listen))
+          return `Le port ${v.listen} est déjà utilisé sur Unraid` + (+v.listen === 80 || +v.listen === 443 ? ' (interface web)' : '') + '.';
+        return '';
+      },
+      submit: e ? 'Enregistrer' : 'Créer',
+      send: v => {
+        delete v.preview;
+        return ['save_frontend', { ...v, id: e ? e.id : '' },
+          r => r.state === 'ok' ? `Frontend prêt : ${r.url}` : r.state === 'off' ? 'Frontend enregistré (désactivé).' : `Enregistré, mais la cible est injoignable : ${r.error}`];
+      }
+    });
+    return v || null;
+  };
+
+  VMNet.dlg.proxyConfig = function () {
+    const p = (VMNet.state || {}).proxy || {};
+    return VMNet.form({
+      title: 'Configuration nginx avancée',
+      wide: true,
+      intro: 'Pour ce que les règles ne couvrent pas. Ce texte est ajouté tel quel à la configuration générée, vérifié par nginx (« nginx -t ») puis appliqué. En cas d’erreur, rien n’est changé.',
+      fields: [
+        { name: 'custom_http', label: 'Dans le bloc http { }', type: 'textarea', rows: 10, value: p.custom_http,
+          placeholder: 'server {\n  listen 9000;\n  location / {\n    proxy_pass http://10.10.10.20:3000;\n  }\n}' },
+        { name: 'custom_stream', label: 'Dans le bloc stream { } (TCP / UDP)', type: 'textarea', rows: 4, value: p.custom_stream,
+          placeholder: 'server { listen 27015 udp; proxy_pass 10.10.10.30:27015; }' },
+        { name: 'extra_ports', label: 'Ports à publier sur Unraid', value: p.extra_ports, placeholder: '9000, 27015',
+          help: 'Les ports écoutés par vos blocs (TCP). Le proxy est recréé quand cette liste change.' }
+      ],
+      submit: 'Vérifier et appliquer',
+      send: v => ['proxy_settings', v, 'Configuration nginx appliquée.']
+    });
+  };
+
+  VMNet.dlg.proxyView = async function () {
+    let res;
+    try { res = await VMNet.api('proxy_config'); } catch (e) { VMNet.toast(e.message, 'error'); return; }
+    await VMNet.modal({
+      title: 'nginx.conf généré par le plugin', wide: true,
+      body: h('div', null,
+        res.live && res.generated !== res.live ? h('p', { class: 'vmnet-warn-box' }, 'La configuration en service est un peu différente (une adresse a changé) : elle sera mise à jour dans les 2 minutes, ou tout de suite avec « Réappliquer ».') : null,
+        h('pre', { class: 'vmnet-pre vmnet-conf' }, res.generated))
+    });
+  };
+
+  VMNet.act.deleteFrontend = async r => {
+    if (await VMNet.confirm('Supprimer le frontend', `Supprimer « ${r.name} » (${r.url}) ?`, true))
+      return VMNet.run('delete_frontend', { id: r.id }, 'Frontend supprimé.');
+  };
+  VMNet.act.toggleFrontend = r => VMNet.run('save_frontend', { ...r, enabled: !r.enabled }, r.enabled ? 'Frontend désactivé.' : 'Frontend activé.');
+  VMNet.act.restartProxy = async () => {
+    if (await VMNet.confirm('Redémarrer le proxy', 'Le conteneur du proxy est recréé : les frontends sont coupés quelques secondes.'))
+      return VMNet.run('proxy_restart', {}, 'Proxy redémarré.');
   };
 
   /* ---------------- Actions simples ---------------- */

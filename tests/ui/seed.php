@@ -12,4 +12,7 @@ vmn_link_router('r1', 'net:dmz');
 vmn_link_router('r1', 'net:lab');
 vmn_link_container('nginx', 'net:dmz');
 vmn_add_dhcp_host('dmz', '52:54:00:dd:00:01', '10.30.0.10', 'web');
+vmn_proxy_save_rule(['name' => 'Jellyfin', 'type' => 'http', 'listen' => 8097, 'target' => 'ct:jellyfin', 'target_port' => 8096]);
+vmn_proxy_save_rule(['name' => 'Home Assistant', 'type' => 'http', 'listen' => 8097, 'domain' => 'ha.lan', 'target' => 'ct:homeassistant', 'target_port' => 8123]);
+vmn_proxy_save_rule(['name' => 'Bureau Windows', 'type' => 'tcp', 'listen' => 3389, 'target' => 'vm:Windows 11', 'target_port' => 3389]);
 echo "seed ok\n";
