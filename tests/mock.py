@@ -25,7 +25,7 @@ def load():
             if isinstance(dn.get(k), list):
                 dn[k] = {}
     for c in st["containers"].values():
-        for k in ("networks", "labels"):
+        for k in ("networks", "labels", "ports", "mounts"):
             if isinstance(c.get(k), list):
                 c[k] = {}
     return st
@@ -50,6 +50,16 @@ def opt(args, name, default=None):
 
 
 # ------------------------------------------------------------------ virsh
+
+def live_of(vm):
+    """Cartes de la VM en cours d'exécution (peuvent différer de la configuration enregistrée)."""
+    return vm.get("live_ifaces", vm["ifaces"])
+
+
+def snapshot_live(vm):
+    """Avant un changement « au prochain démarrage » sur une VM allumée : on fige l'état en cours."""
+    if vm["state"] == "running" and "live_ifaces" not in vm:
+        vm["live_ifaces"] = json.loads(json.dumps(vm["ifaces"]))
 
 def virsh(args, st):
     cmd = args[0]
@@ -151,10 +161,10 @@ def virsh(args, st):
         vm = vms.get(args[1]) or die("domain not found")
         print(vm["state"])
     elif cmd == "domiflist":
-        vm = vms.get(args[1]) or die("domain not found")
+        vm = vms.get(args[-1]) or die("domain not found")
         print(" Interface   Type     Source    Model    MAC")
         print("-------------------------------------------------------")
-        for i, itf in enumerate(vm["ifaces"]):
+        for i, itf in enumerate(vm["ifaces"] if "--inactive" in args else live_of(vm)):
             tap = f"vnet{i}" if vm["state"] == "running" else "-"
             print(f" {tap}       {itf['type']}   {itf['source']}    {itf['model']}   {itf['mac']}")
         print()
@@ -171,12 +181,55 @@ def virsh(args, st):
         vm = vms.get(opt(args, "--domain")) or die("domain not found")
         if "--live" in args and vm["state"] != "running":
             die("domain is not running")
-        vm["ifaces"].append({"type": opt(args, "--type"), "source": opt(args, "--source"), "model": opt(args, "--model"), "mac": opt(args, "--mac"), "ip": ""})
+        if "--live" in args and vm.get("no_hotplug"):
+            die("Failed to attach interface\nerror: internal error: No more available PCI slots")
+        new = {"type": opt(args, "--type"), "source": opt(args, "--source"), "model": opt(args, "--model"), "mac": opt(args, "--mac"), "ip": ""}
+        if "--live" in args:
+            if "live_ifaces" in vm:
+                vm["live_ifaces"].append(dict(new))
+        else:
+            snapshot_live(vm)
+        vm["ifaces"].append(new)
         save(st)
         print("Interface attached successfully")
+    elif cmd == "dumpxml":
+        vm = vms.get(args[-1]) or die("domain not found")
+        out = ["<domain type='kvm'>", "  <name>%s</name>" % args[-1], "  <devices>"]
+        for i, itf in enumerate(vm["ifaces"]):
+            src = "<source network='%s'/>" % itf["source"] if itf["type"] == "network" else "<source bridge='%s'/>" % itf["source"]
+            out.append("    <interface type='%s'>\n      <mac address='%s'/>\n      %s\n      <model type='%s'/>\n"
+                       "      <address type='pci' domain='0x0000' bus='0x0%d' slot='0x00' function='0x0'/>\n    </interface>" % (itf["type"], itf["mac"], src, itf["model"], i + 1))
+        out += ["  </devices>", "</domain>"]
+        print("\n".join(out))
+    elif cmd == "update-device":
+        vm = vms.get(args[1]) or die("domain not found")
+        el = ET.parse(args[2]).getroot()
+        mac = el.find("mac").get("address")
+        itf = next((i for i in vm["ifaces"] if i["mac"] == mac), None) or die("device not found")
+        if "--live" in args and vm["state"] == "running" and (vm.get("no_hotplug") or itf["type"] != el.get("type")):
+            die("Operation not supported: unable to change config on 'network' network type")
+        if el.find("model") is None or el.find("model").get("type") != itf["model"] or el.find("address") is None:
+            die("cannot modify network device model or address")
+        if "--live" in args:
+            for li in vm.get("live_ifaces", []):
+                if li["mac"] == mac:
+                    li["type"], li["source"] = el.get("type"), el.find("source").get("bridge")
+        else:
+            snapshot_live(vm)
+        itf["type"] = el.get("type")
+        itf["source"] = el.find("source").get("bridge") or el.find("source").get("network")
+        save(st)
+        print("Device updated successfully")
     elif cmd == "detach-interface":
         vm = vms.get(opt(args, "--domain")) or die("domain not found")
         mac = opt(args, "--mac")
+        if "--live" in args:
+            if mac not in [i["mac"] for i in live_of(vm)]:
+                die("No interface found whose type is bridge and MAC address is " + mac)
+            if "live_ifaces" in vm:
+                vm["live_ifaces"] = [i for i in vm["live_ifaces"] if i["mac"] != mac]
+        else:
+            snapshot_live(vm)
         before = len(vm["ifaces"])
         vm["ifaces"] = [i for i in vm["ifaces"] if i["mac"] != mac]
         if len(vm["ifaces"]) == before:

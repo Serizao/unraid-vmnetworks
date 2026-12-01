@@ -137,6 +137,8 @@
 .vn-edge-uplink .vn-line { stroke-dasharray: 2 5; stroke-linecap: round; }
 .vn-edge.vn-off .vn-line { opacity: 0.45; }
 .vn-edge.vn-broken .vn-line { stroke: var(--vn-danger); stroke-dasharray: 3 4; }
+.vn-edge.vn-pending .vn-line { stroke-dasharray: 6 5; opacity: 0.8; }
+.vn-edge.vn-pending .vn-lbl { fill: var(--vn-warn); }
 .vn-edge.vn-related .vn-line { stroke-width: 3; opacity: 1; }
 .vn-edge.vn-selected .vn-line { stroke: var(--vn-accent); stroke-width: 3.5; opacity: 1; }
 .vn-lbl-bg { fill: var(--vn-card); stroke: var(--vn-border); }
@@ -213,4 +215,5 @@
 .vmnet-toast { background: #2b2f35; color: #fff; padding: 10px 14px; border-radius: 8px; box-shadow: 0 6px 24px rgba(0, 0, 0, 0.3); font-size: 13px; transition: opacity 0.5s, transform 0.5s; border-left: 4px solid #6b7280; }
 .vmnet-toast-ok { border-left-color: #2fa84f; }
 .vmnet-toast-error { border-left-color: #d63b3b; }
+.vmnet-toast-warn { border-left-color: #e39b1b; }
 .vmnet-toast.vmnet-hide { opacity: 0; transform: translateY(8px); }

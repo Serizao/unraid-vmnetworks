@@ -246,6 +246,41 @@ const ok = (c, what) => { console.log((c ? '  ok   ' : '  FAIL ') + what); if (!
   ok(/lab/.test(manageText) && /Routeur DMZ/.test(manageText) && /jellyfin/.test(manageText), 'onglet Réseaux et routeurs rempli');
   await page.screenshot({ path: OUT + '/7-gestion.png', fullPage: true });
 
+  // Cartes réseau des VM : ajout (VM sans emplacement libre → au prochain démarrage), changement de réseau
+  const vmRowText = name => page.evaluate(name => [...document.querySelectorAll('#vmnet-manage tr')].find(tr => tr.querySelector('td strong')?.textContent === name)?.innerText || '', name);
+  const vmRowClick = (name, label) => page.evaluate((name, label) => {
+    const row = [...document.querySelectorAll('#vmnet-manage tr')].find(tr => tr.querySelector('td strong')?.textContent === name);
+    [...row.querySelectorAll('button')].find(b => b.textContent === label).click();
+  }, name, label);
+  await vmRowClick('Bazzite', '+ Carte réseau');
+  await page.waitForSelector('.vmnet-modal select[name="target"]');
+  const modelLabel = await page.$eval('.vmnet-modal select[name="model"]', e => e.options[e.selectedIndex].textContent);
+  ok(/Comme les autres cartes de la VM \(virtio\)/.test(modelLabel), 'modèle proposé : ' + modelLabel);
+  await page.select('.vmnet-modal select[name="target"]', 'net:dmz');
+  await page.screenshot({ path: OUT + '/16-carte-reseau.png' });
+  await page.click('.vmnet-modal .vmnet-primary');
+  await page.waitForSelector('.vmnet-modal', { hidden: true, timeout: 8000 });
+  ok(await page.waitForFunction(() => /prochain démarrage/.test(document.querySelector('.vmnet-toasts')?.innerText || ''), { timeout: 8000 }).then(() => true, () => false),
+    'VM sans emplacement libre : message « active au prochain démarrage »');
+  ok(await page.waitForFunction(() => {
+    const row = [...document.querySelectorAll('#vmnet-manage tr')].find(tr => tr.querySelector('td strong')?.textContent === 'Bazzite');
+    return row && /dmz[^\n]*au prochain démarrage/.test(row.innerText);
+  }, { timeout: 8000 }).then(() => true, () => false), 'nouvelle carte visible, marquée « au prochain démarrage »');
+  await page.evaluate(() => {
+    const row = [...document.querySelectorAll('#vmnet-manage tr')].find(tr => tr.querySelector('td strong')?.textContent === 'Windows 11');
+    const card = [...row.querySelectorAll('.vmnet-iface')].find(d => /br0/.test(d.textContent));
+    [...card.querySelectorAll('button')].find(b => b.textContent === 'changer de réseau').click();
+  });
+  await page.waitForSelector('.vmnet-modal select[name="target"]');
+  await page.select('.vmnet-modal select[name="target"]', 'net:iso');
+  await page.click('.vmnet-modal .vmnet-primary');
+  await page.waitForSelector('.vmnet-modal', { hidden: true, timeout: 8000 });
+  ok(await page.waitForFunction(() => {
+    const row = [...document.querySelectorAll('#vmnet-manage tr')].find(tr => tr.querySelector('td strong')?.textContent === 'Windows 11');
+    return row && /iso[^\n]*52:54:00:aa:bb:02/.test(row.innerText) && !/br0/.test(row.innerText);
+  }, { timeout: 8000 }).then(() => true, () => false), 'Windows 11 (éteinte) : carte déplacée de br0 vers iso');
+  await page.screenshot({ path: OUT + '/17-cartes-vm.png', fullPage: true });
+
   // Retour à la topologie (onglet masqué puis réaffiché)
   await page.click('#t1');
   await sleep(400);

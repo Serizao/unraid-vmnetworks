@@ -118,7 +118,7 @@
     busy(true);
     try {
       const res = await VMNet.api(action, data);
-      if (okMsg) VMNet.toast(typeof okMsg === 'function' ? okMsg(res) : okMsg, 'ok');
+      if (okMsg) VMNet.say(typeof okMsg === 'function' ? okMsg(res) : okMsg);
       await VMNet.refresh();
       return res;
     } catch (e) {
@@ -154,8 +154,15 @@
     if (!toastBox) { toastBox = h('div', { class: 'vmnet-toasts' }); document.body.appendChild(toastBox); }
     const t = h('div', { class: 'vmnet-toast vmnet-toast-' + (type || 'info') }, msg);
     toastBox.appendChild(t);
-    setTimeout(() => t.classList.add('vmnet-hide'), type === 'error' ? 9000 : 4000);
-    setTimeout(() => t.remove(), type === 'error' ? 9600 : 4600);
+    const long = type === 'error' || type === 'warn';
+    setTimeout(() => t.classList.add('vmnet-hide'), long ? 10000 : 4000);
+    setTimeout(() => t.remove(), long ? 10600 : 4600);
+  };
+  /** Message de réussite : texte, ou {msg, type} (« warn » pour un changement appliqué au prochain démarrage). */
+  VMNet.say = function (m) {
+    if (!m) return;
+    if (typeof m === 'object') VMNet.toast(m.msg, m.type || 'ok');
+    else VMNet.toast(m, 'ok');
   };
 
   let busyCount = 0;
@@ -241,7 +248,7 @@
         }
         if (f.type === 'select') {
           input = h('select', { name: f.name, disabled: f.disabled },
-            f.options.map(o => h('option', { value: o.value, selected: String(o.value) === String(f.value) }, o.label)));
+            f.options.map(o => h('option', { value: o.value, selected: String(o.value) === String(f.value), disabled: !!o.disabled }, o.label)));
         } else if (f.type === 'checkbox') {
           input = h('input', { type: 'checkbox', name: f.name, checked: !!f.value, disabled: f.disabled });
         } else if (f.type === 'textarea') {
@@ -286,7 +293,7 @@
             busy(true);
             try {
               const res = await VMNet.api(action, data);
-              if (okMsg) VMNet.toast(typeof okMsg === 'function' ? okMsg(res) : okMsg, 'ok');
+              if (okMsg) VMNet.say(typeof okMsg === 'function' ? okMsg(res) : okMsg);
               await VMNet.refresh();
               return res || true;
             } catch (e) {
@@ -474,24 +481,7 @@
     const tName = VMNet.targetLabel(targetId);
     const tNet = tgt.kind === 'net' ? tgt.obj : null;
     if (tNet && !tNet.active) { VMNet.toast(`Le réseau « ${tNet.name} » est arrêté : démarrez-le d’abord.`, 'error'); return null; }
-    if (src.kind === 'vm') {
-      const running = src.obj.state === 'running';
-      const canReserve = tNet && tNet.subnet && tNet.services_by !== 'none';
-      const v = await VMNet.form({
-        title: `Relier « ${src.obj.name} » à « ${tName} »`,
-        intro: (running ? 'La VM est allumée : la carte réseau est ajoutée à chaud (et enregistrée pour les prochains démarrages).' : 'Une carte réseau sera ajoutée à la VM.') +
-          (tNet && tNet.subnet ? ` Sous-réseau : ${tNet.subnet}.` : ''),
-        fields: [
-          { name: 'model', label: 'Modèle de carte', type: 'select', value: 'virtio', options: [{ value: 'virtio', label: 'virtio (recommandé)' }, { value: 'e1000', label: 'e1000 (compatibilité)' }, { value: 'rtl8139', label: 'rtl8139 (ancien)' }] },
-          canReserve ? { name: 'fixed', label: 'Donner une IP fixe à cette VM (réservation DHCP)', type: 'checkbox', value: false } : null,
-          canReserve ? { name: 'reserve_ip', label: 'IP fixe', placeholder: n2ip(cidr(tNet.subnet).net + 10), show: v => v.fixed } : null
-        ].filter(Boolean),
-        validate: v => (v.fixed && ip2n(v.reserve_ip) === null) ? 'Adresse IP invalide.' : '',
-        submit: 'Relier',
-        send: v => ['link_vm', { vm: src.obj.name, target: targetId, model: v.model, reserve_ip: v.fixed ? v.reserve_ip : '' }, r => `VM reliée (MAC ${r.mac}).`]
-      });
-      return v || null;
-    }
+    if (src.kind === 'vm') return VMNet.dlg.addNic(src.obj, targetId);
     if (src.kind === 'ct') {
       const v = await VMNet.form({
         title: `Relier le conteneur « ${src.obj.name} » à « ${tName} »`,
@@ -521,6 +511,110 @@
     }
     return null;
   };
+
+  /* ---------------- Cartes réseau des VM ---------------- */
+
+  /** Réseaux et ponts qu'une carte de VM peut rejoindre. */
+  function nicTargets(st, exclude) {
+    const opts = [{ value: '', label: 'Choisir…' }];
+    (st.networks || []).forEach(n => {
+      if ('net:' + n.name === exclude) return;
+      opts.push({ value: 'net:' + n.name, label: n.name + (n.subnet ? ' (' + n.subnet + ')' : ' (niveau 2)') + (n.active ? '' : ' — arrêté'), disabled: !n.active });
+    });
+    (st.bridges || []).forEach(b => {
+      if (b.id === exclude) return;
+      opts.push({ value: b.id, label: VMNet.targetLabel(b.id) + (b.apipa || !b.link ? ' — pas de câble' : '') });
+    });
+    return opts;
+  }
+
+  function modelOptions(vm) {
+    const cur = (vm.ifaces.find(i => i.model && i.model !== '-') || {}).model;
+    return [
+      { value: 'auto', label: cur ? `Comme les autres cartes de la VM (${cur})` : 'Automatique (virtio)' },
+      { value: 'virtio-net', label: 'virtio-net — rapide (Linux, ou Windows avec les pilotes virtio)' },
+      { value: 'e1000', label: 'e1000 — compatible partout (Windows sans pilotes virtio)' },
+      { value: 'e1000e', label: 'e1000e' },
+      { value: 'rtl8139', label: 'rtl8139 — très ancien' },
+      { value: 'vmxnet3', label: 'vmxnet3 — VM venant de VMware' }
+    ];
+  }
+
+  function canReserveOn(st, target) {
+    const n = (st.networks || []).find(x => 'net:' + x.name === target);
+    return n && n.subnet && n.services_by !== 'none' ? n : null;
+  }
+
+  const nicDone = r => r.pending
+    ? { msg: `Carte réseau ajoutée à la configuration : elle sera active au prochain démarrage de la VM (${r.reason}).`, type: 'warn' }
+    : `Carte réseau ajoutée (${r.model}, MAC ${r.mac}).`;
+
+  /** Ajouter une carte réseau à une VM (target facultatif : réseau déjà choisi, par glisser-déposer). */
+  VMNet.dlg.addNic = async function (vm, target) {
+    const st = VMNet.state || {};
+    const running = vm.state === 'running';
+    const v = await VMNet.form({
+      title: `Nouvelle carte réseau pour « ${vm.name} »`,
+      intro: running
+        ? 'La VM est allumée : la carte est branchée à chaud si la VM le permet. Sinon (machine q35 sans emplacement libre, GPU en passthrough…), elle est enregistrée et sera active au prochain démarrage de la VM.'
+        : 'La carte sera active au prochain démarrage de la VM.',
+      fields: [
+        { name: 'target', label: 'Réseau', type: 'select', value: target || '', options: nicTargets(st, '') },
+        { name: 'model', label: 'Modèle de carte', type: 'select', value: 'auto', options: modelOptions(vm),
+          help: 'Windows sans pilotes virtio ne verra pas une carte virtio : choisissez alors e1000.' },
+        { name: 'fixed', label: 'Donner une IP fixe à cette carte (réservation DHCP)', type: 'checkbox', value: false, show: v => !!canReserveOn(st, v.target) },
+        { name: 'reserve_ip', label: 'IP fixe', placeholder: 'ex. 10.10.10.20', show: v => v.fixed && !!canReserveOn(st, v.target) }
+      ],
+      change: (v, ui) => {
+        const n = canReserveOn(st, v.target);
+        if (n) ui.placeholder('reserve_ip', n2ip(cidr(n.subnet).net + 10));
+      },
+      validate: v => {
+        if (!v.target) return 'Choisissez un réseau.';
+        if (v.fixed && canReserveOn(st, v.target) && ip2n(v.reserve_ip) === null) return 'Adresse IP invalide.';
+        return '';
+      },
+      submit: 'Ajouter la carte',
+      send: v => ['link_vm', { vm: vm.name, target: v.target, model: v.model, reserve_ip: v.fixed && canReserveOn(st, v.target) ? v.reserve_ip : '' }, nicDone]
+    });
+    return v || null;
+  };
+
+  /** Changer le réseau d'une carte existante (même MAC, même modèle). */
+  VMNet.dlg.moveNic = async function (vm, iface) {
+    const st = VMNet.state || {};
+    const running = vm.state === 'running';
+    const from = VMNet.targetLabel(iface.target || iface.source);
+    const v = await VMNet.form({
+      title: `Changer le réseau de la carte ${iface.mac}`,
+      intro: `« ${vm.name} » : la carte passe de « ${from} » au réseau choisi. Elle garde son adresse MAC et son modèle.` +
+        (running ? ' La VM est allumée : le changement est fait à chaud si possible, sinon au prochain démarrage.' : ''),
+      fields: [
+        { name: 'target', label: 'Nouveau réseau', type: 'select', value: '', options: nicTargets(st, iface.target) },
+        { name: 'fixed', label: 'Donner une IP fixe à cette carte dans le nouveau réseau', type: 'checkbox', value: false, show: v => !!canReserveOn(st, v.target) },
+        { name: 'reserve_ip', label: 'IP fixe', placeholder: 'ex. 10.10.10.20', show: v => v.fixed && !!canReserveOn(st, v.target) }
+      ],
+      change: (v, ui) => {
+        const n = canReserveOn(st, v.target);
+        if (n) ui.placeholder('reserve_ip', n2ip(cidr(n.subnet).net + 10));
+      },
+      validate: v => {
+        if (!v.target) return 'Choisissez le nouveau réseau.';
+        if (v.fixed && canReserveOn(st, v.target) && ip2n(v.reserve_ip) === null) return 'Adresse IP invalide.';
+        return '';
+      },
+      submit: 'Changer de réseau',
+      send: v => ['move_vm_iface', { vm: vm.name, mac: iface.mac, target: v.target, reserve_ip: v.fixed && canReserveOn(st, v.target) ? v.reserve_ip : '' },
+        r => r.pending ? { msg: `Changement enregistré : la carte passera sur le nouveau réseau au prochain démarrage de la VM (${r.reason}).`, type: 'warn' }
+          : 'Carte déplacée sur le nouveau réseau.']
+    });
+    return v || null;
+  };
+
+  /** Libellé d'un changement de carte pas encore appliqué (VM allumée). */
+  VMNet.pendingText = i => i.pending === 'add' ? 'au prochain démarrage'
+    : i.pending === 'remove' ? 'retirée au prochain démarrage'
+    : i.pending === 'move' ? '→ ' + VMNet.targetLabel(i.next_target) + ' au prochain démarrage' : '';
 
   /* ---------------- Frontends (proxy nginx) ---------------- */
 
@@ -811,8 +905,9 @@
       return VMNet.act.netOp(n, 'stop');
   };
   VMNet.act.unlinkVm = async (vm, iface) => {
-    if (await VMNet.confirm('Déconnecter la VM', `Retirer la carte réseau ${iface.mac} de « ${vm.name} » (réseau ${VMNet.targetLabel(iface.target || iface.source)}) ?`, true))
-      return VMNet.run('unlink_vm', { vm: vm.name, mac: iface.mac }, 'Carte réseau retirée.');
+    if (await VMNet.confirm('Retirer la carte réseau', `Retirer la carte réseau ${iface.mac} de « ${vm.name} » (réseau ${VMNet.targetLabel(iface.target || iface.source)}) ?`, true))
+      return VMNet.run('unlink_vm', { vm: vm.name, mac: iface.mac },
+        r => r.pending ? { msg: `Retrait enregistré : la carte disparaîtra au prochain démarrage de la VM (${r.reason}).`, type: 'warn' } : 'Carte réseau retirée.');
   };
   VMNet.act.unlinkCt = async (ct, link) => {
     if (await VMNet.confirm('Déconnecter le conteneur', `Retirer « ${ct.name} » du réseau ${VMNet.targetLabel(link.target)} ?`, true))

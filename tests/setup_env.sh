@@ -27,7 +27,7 @@ st = {
     "Bazzite": {"state": "running", "ifaces": [
       {"type": "network", "source": "default", "model": "virtio", "mac": "52:54:00:aa:bb:01", "ip": "192.168.122.57"}]},
     "Windows 11": {"state": "shut off", "ifaces": [
-      {"type": "bridge", "source": "br0", "model": "virtio", "mac": "52:54:00:aa:bb:02", "ip": ""}]},
+      {"type": "bridge", "source": "br0", "model": "virtio-net", "mac": "52:54:00:aa:bb:02", "ip": ""}]},
   },
   "containers": {
     "jellyfin": {"id": "aaaaaaaaaaaa", "name": "jellyfin", "state": "running", "image": "jellyfin/jellyfin", "labels": {}, "networks": {"bridge": {"ip": "172.17.0.2"}},

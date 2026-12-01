@@ -127,11 +127,15 @@
       h('td', null, h('strong', null, vm.name)),
       h('td', null, vm.state === 'running' ? badge('allumée', 'vmnet-on') : badge(vm.state === 'shut off' ? 'éteinte' : vm.state, 'vmnet-off')),
       h('td', null, vm.ifaces.length ? vm.ifaces.map(i => h('div', { class: 'vmnet-iface' },
-        h('span', null, V.targetLabel(i.target || i.source)), ' ', h('span', { class: 'vmnet-mono vmnet-muted' }, i.mac), i.ip ? h('span', { class: 'vmnet-mono' }, ' · ' + i.ip) : null,
-        ' ', h('button', { type: 'button', class: 'vmnet-link-btn vmnet-danger-text', onclick: () => V.act.unlinkVm(vm, i) }, 'retirer'))) : h('span', { class: 'vmnet-muted' }, 'aucune carte réseau')),
-      h('td', { class: 'vmnet-right' }, linkSelect(st, vm.id))));
+        h('span', null, V.targetLabel(i.target || i.source)), ' ', h('span', { class: 'vmnet-mono vmnet-muted' }, i.mac),
+        h('span', { class: 'vmnet-muted vmnet-small' }, ' ' + (i.model && i.model !== '-' ? i.model : '')),
+        i.ip ? h('span', { class: 'vmnet-mono' }, ' · ' + i.ip) : null,
+        i.pending ? badge(V.pendingText(i), 'vmnet-warn', 'La VM est allumée : ce changement sera appliqué à son prochain démarrage.') : null,
+        ' ', i.pending === 'remove' ? null : h('button', { type: 'button', class: 'vmnet-link-btn', onclick: () => V.dlg.moveNic(vm, i) }, 'changer de réseau'),
+        ' ', i.pending === 'remove' ? null : h('button', { type: 'button', class: 'vmnet-link-btn vmnet-danger-text', onclick: () => V.act.unlinkVm(vm, i) }, 'retirer'))) : h('span', { class: 'vmnet-muted' }, 'aucune carte réseau')),
+      h('td', { class: 'vmnet-right' }, btn('+ Carte réseau', () => V.dlg.addNic(vm), 'vmnet-primary'))));
     const vmTable = vmRows.length ? h('table', { class: 'vmnet-table' },
-      h('thead', null, h('tr', null, h('th', null, 'VM'), h('th', null, 'État'), h('th', null, 'Cartes réseau'), h('th', null, 'Relier à'))),
+      h('thead', null, h('tr', null, h('th', null, 'VM'), h('th', null, 'État'), h('th', null, 'Cartes réseau'), h('th'))),
       h('tbody', null, vmRows)) : h('p', { class: 'vmnet-muted' }, 'Aucune VM.');
 
     const cts = st.containers || [];

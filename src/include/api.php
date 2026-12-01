@@ -50,7 +50,8 @@ try {
     case 'del_dhcp_host':    $res = vmn_del_dhcp_host($s('net'), $s('mac')); break;
     case 'add_dns_host':     $res = vmn_add_dns_host($s('net'), $s('ip'), $s('hostname')); break;
     case 'del_dns_host':     $res = vmn_del_dns_host($s('net'), $s('ip'), $s('hostname')); break;
-    case 'link_vm':          $res = vmn_link_vm((string)($data['vm'] ?? ''), $s('target'), $s('reserve_ip'), $s('model', 'virtio')); break;
+    case 'link_vm':          $res = vmn_link_vm((string)($data['vm'] ?? ''), $s('target'), $s('reserve_ip'), $s('model', 'auto')); break;
+    case 'move_vm_iface':    $res = vmn_move_vm_iface((string)($data['vm'] ?? ''), $s('mac'), $s('target'), $s('reserve_ip')); break;
     case 'unlink_vm':        $res = vmn_unlink_vm((string)($data['vm'] ?? ''), $s('mac')); break;
     case 'link_container':   $res = vmn_link_container($s('container'), $s('target'), $s('ip')); break;
     case 'unlink_container': $res = vmn_unlink_container($s('container'), $s('target')); break;

@@ -2,7 +2,7 @@
 <!DOCTYPE PLUGIN [
 <!ENTITY name      "vmnetworks">
 <!ENTITY author    "vmnetworks">
-<!ENTITY version   "2026.11.30.3">
+<!ENTITY version   "2026.12.01">
 <!ENTITY launch    "VMNetworks">
 <!ENTITY pluginURL "https://raw.githubusercontent.com/Serizao/unraid-vmnetworks/main/vmnetworks.plg">
 <!ENTITY plugdir   "/usr/local/emhttp/plugins/&name;">
@@ -18,6 +18,12 @@
 - Ponts et VLAN d'Unraid, liens VM et conteneurs Docker
 - Routeur virtuel (DHCP, DNS, NAT, routage entre réseaux)
 - Vue graphique avec glisser-relier
+
+###2026.12.01
+- Cartes réseau des VM : si la VM allumée ne permet pas le branchement à chaud (q35 sans emplacement libre, passthrough…), la carte est enregistrée et active au prochain démarrage au lieu d'échouer
+- Nouvelle carte : même modèle que les autres cartes de la VM par défaut (virtio-net, e1000…)
+- Changer le réseau d'une carte existante (même MAC)
+- Changements en attente affichés (« au prochain démarrage »)
 
 ###2026.11.30.3
 - Ports Docker : retirer la publication d'un port (proposé à la création d'un frontend, ou à la main) et la remettre (proposé à la suppression du frontend, ou à la main)
@@ -506,8 +512,8 @@ function vmn_domstate(string $vm): string {
   return trim(vmn_run(['virsh', 'domstate', $vm]));
 }
 
-function vmn_domiflist(string $vm): array {
-  $out = vmn_run(['virsh', 'domiflist', $vm], $rc);
+function vmn_domiflist(string $vm, bool $inactive = false): array {
+  $out = vmn_run(array_merge(['virsh', 'domiflist'], $inactive ? ['--inactive'] : [], [$vm]), $rc);
   $r = [];
   if ($rc !== 0) return $r;
   $past = false;
@@ -1137,10 +1143,31 @@ function vmn_resolve_target(string $target, array $cfg): array {
   throw new VmnError("Cible de connexion inconnue.");
 }
 
-function vmn_link_vm(string $vm, string $target, string $reserveIp = '', string $model = 'virtio'): array {
+/** Modèle des cartes réseau déjà présentes dans la VM (la nouvelle carte utilisera les mêmes pilotes). */
+function vmn_vm_default_model(string $vm): string {
+  foreach (vmn_domiflist($vm) as $i) if ($i['model'] !== '' && $i['model'] !== '-') return $i['model'];
+  return 'virtio';
+}
+
+/** Explication lisible d'un échec de branchement à chaud. */
+function vmn_hotplug_reason(string $out): string {
+  if (stripos($out, 'No more available PCI slots') !== false || stripos($out, 'no free') !== false)
+    return "la VM n'a plus d'emplacement PCI libre pour un branchement à chaud";
+  if (stripos($out, 'not supported') !== false || stripos($out, 'unsupported') !== false)
+    return "la VM ne permet pas ce changement à chaud";
+  $l = trim(preg_replace('/^error:\s*/mi', '', explode("\n", trim($out))[0] ?? ''));
+  return $l !== '' ? $l : 'refus de libvirt';
+}
+
+/**
+ * Ajoute une carte réseau à la VM. Allumée : branchement à chaud si possible ; sinon (machine q35 sans
+ * emplacement libre, passthrough…) la carte est ajoutée à la configuration et sera active au prochain démarrage.
+ */
+function vmn_link_vm(string $vm, string $target, string $reserveIp = '', string $model = 'auto'): array {
   $cfg = vmn_cfg_load();
   if (!vmn_vm_exists($vm)) throw new VmnError("VM introuvable : $vm");
-  if (!in_array($model, ['virtio', 'virtio-net', 'e1000', 'e1000e', 'rtl8139', 'vmxnet3'], true)) $model = 'virtio';
+  if ($model === '' || $model === 'auto') $model = vmn_vm_default_model($vm);
+  if (!in_array($model, ['virtio', 'virtio-net', 'virtio-transitional', 'e1000', 'e1000e', 'rtl8139', 'vmxnet3'], true)) $model = 'virtio';
   $t = vmn_resolve_target($target, $cfg);
   $mac = vmn_random_mac();
   $running = vmn_domstate($vm) === 'running';
@@ -1149,27 +1176,105 @@ function vmn_link_vm(string $vm, string $target, string $reserveIp = '', string 
     vmn_ip2int($reserveIp);
     vmn_ip_conflicts($t['net'], $reserveIp);
   }
-  vmn_must(['virsh', 'attach-interface', '--domain', $vm, '--type', 'bridge', '--source', $t['bridge'],
-            '--model', $model, '--mac', $mac, '--config', ...($running ? ['--live'] : [])],
-    "Connexion de la VM « $vm »");
+  $base = ['virsh', 'attach-interface', '--domain', $vm, '--type', 'bridge', '--source', $t['bridge'],
+           '--model', $model, '--mac', $mac, '--config'];
+  $live = false;
+  $why = '';
+  if ($running) {
+    $out = vmn_run(array_merge($base, ['--live']), $rc);
+    if ($rc === 0) $live = true;
+    else $why = vmn_hotplug_reason($out);
+  }
+  if (!$live) vmn_must($base, "Ajout d'une carte réseau à « $vm »");
   if ($reserveIp !== '') vmn_add_dhcp_host($t['net']['name'], $mac, $reserveIp, vmn_hostname_from($vm));
-  vmn_log("VM reliée: $vm -> {$t['bridge']} ($mac)");
-  return ['vm' => $vm, 'mac' => $mac, 'bridge' => $t['bridge'], 'live' => $running];
+  vmn_log("VM reliée: $vm -> {$t['bridge']} ($mac, $model" . ($running && !$live ? ", au prochain démarrage : $why" : '') . ")");
+  return ['vm' => $vm, 'mac' => $mac, 'bridge' => $t['bridge'], 'model' => $model, 'live' => $live,
+          'pending' => $running && !$live, 'reason' => $why];
+}
+
+/**
+ * Change le réseau d'une carte existante (même adresse MAC, même modèle).
+ * Allumée : à chaud si libvirt le permet, sinon au prochain démarrage de la VM.
+ */
+function vmn_move_vm_iface(string $vm, string $mac, string $target, string $reserveIp = ''): array {
+  $cfg = vmn_cfg_load();
+  if (!vmn_vm_exists($vm)) throw new VmnError("VM introuvable : $vm");
+  $mac = vmn_valid_mac($mac);
+  $t = vmn_resolve_target($target, $cfg);
+  if ($reserveIp !== '') {
+    if (!$t['net'] || $t['net']['subnet'] === '') throw new VmnError("Ce réseau ne gère pas de réservations DHCP.");
+    vmn_ip2int($reserveIp);
+    vmn_ip_conflicts($t['net'], $reserveIp);
+  }
+  $xml = vmn_must(['virsh', 'dumpxml', '--inactive', $vm], "Lecture de la configuration de « $vm »");
+  $d = new DOMDocument();
+  $prev = libxml_use_internal_errors(true);
+  $ok = $d->loadXML($xml);
+  libxml_use_internal_errors($prev);
+  if (!$ok) throw new VmnError("Configuration de « $vm » illisible.");
+  $xp = new DOMXPath($d);
+  $if = null;
+  foreach ($xp->query('/domain/devices/interface') as $n) {
+    if (strtolower($xp->evaluate('string(mac/@address)', $n)) === $mac) $if = $n;
+  }
+  if (!$if) throw new VmnError("Carte $mac introuvable dans la configuration de « $vm ».");
+  $old = $if->getAttribute('type') === 'network' ? $xp->evaluate('string(source/@network)', $if) : $xp->evaluate('string(source/@bridge)', $if);
+  if ($if->getAttribute('type') === 'bridge' && $old === $t['bridge']) throw new VmnError("Cette carte est déjà sur ce réseau.");
+  // Nouvelle source : pont du réseau choisi. On retire ce qui ne vaut que pour l'ancienne (portgroup, virtualport, target).
+  foreach (['source', 'virtualport', 'target', 'vlan'] as $tag) foreach (iterator_to_array($xp->query($tag, $if)) as $x) $if->removeChild($x);
+  $if->setAttribute('type', 'bridge');
+  $src = $d->createElement('source');
+  $src->setAttribute('bridge', $t['bridge']);
+  $macEl = $xp->query('mac', $if)->item(0);
+  $if->insertBefore($src, $macEl ? $macEl->nextSibling : $if->firstChild);
+  $file = vmn_tmpfile($d->saveXML($if));
+  $running = vmn_domstate($vm) === 'running';
+  $live = false;
+  $why = '';
+  try {
+    if ($running) {
+      $out = vmn_run(['virsh', 'update-device', $vm, $file, '--config', '--live'], $rc);
+      if ($rc === 0) $live = true;
+      else $why = vmn_hotplug_reason($out);
+    }
+    if (!$live) vmn_must(['virsh', 'update-device', $vm, $file, '--config'], "Changement de réseau de la carte $mac");
+  } finally {
+    @unlink($file);
+  }
+  // Les réservations de l'ancien réseau ne valent plus.
+  vmn_forget_mac($mac);
+  if ($reserveIp !== '') vmn_add_dhcp_host($t['net']['name'], $mac, $reserveIp, vmn_hostname_from($vm));
+  vmn_log("VM $vm : carte $mac déplacée de $old vers {$t['bridge']}" . ($running && !$live ? " (au prochain démarrage : $why)" : ''));
+  return ['vm' => $vm, 'mac' => $mac, 'from' => $old, 'bridge' => $t['bridge'], 'live' => $live,
+          'pending' => $running && !$live, 'reason' => $why];
 }
 
 function vmn_unlink_vm(string $vm, string $mac): array {
   if (!vmn_vm_exists($vm)) throw new VmnError("VM introuvable : $vm");
   $mac = vmn_valid_mac($mac);
   $if = null;
-  foreach (vmn_domiflist($vm) as $i) if ($i['mac'] === $mac) $if = $i;
+  // Configuration enregistrée d'abord (une carte « au prochain démarrage » n'est pas encore branchée).
+  foreach (array_merge(vmn_domiflist($vm), vmn_domiflist($vm, true)) as $i) if ($i['mac'] === $mac) $if = $i;
   if (!$if) throw new VmnError("Interface $mac introuvable sur la VM.");
   $type = $if['type'] === 'network' ? 'network' : 'bridge';
   $running = vmn_domstate($vm) === 'running';
-  vmn_must(['virsh', 'detach-interface', '--domain', $vm, '--type', $type, '--mac', $mac, '--config', ...($running ? ['--live'] : [])],
-    "Déconnexion de la VM « $vm »");
+  $base = ['virsh', 'detach-interface', '--domain', $vm, '--type', $type, '--mac', $mac, '--config'];
+  $live = false;
+  $why = '';
+  if ($running) {
+    $out = vmn_run(array_merge($base, ['--live']), $rc);
+    if ($rc === 0) $live = true;
+    else $why = vmn_hotplug_reason($out);
+  }
+  if (!$live) {
+    $out = vmn_run($base, $rc);
+    // Carte déjà absente de la configuration (retrait déjà enregistré) : rien d'autre à faire.
+    if ($rc !== 0 && in_array($mac, array_column(vmn_domiflist($vm, true), 'mac'), true))
+      throw new VmnError("Déconnexion de la VM « $vm » : " . trim(preg_replace('/^error:\s*/mi', '', $out)));
+  }
   vmn_forget_mac($mac);
-  vmn_log("VM déconnectée: $vm ($mac)");
-  return ['vm' => $vm, 'mac' => $mac];
+  vmn_log("VM déconnectée: $vm ($mac)" . ($running && !$live ? " au prochain démarrage : $why" : ''));
+  return ['vm' => $vm, 'mac' => $mac, 'live' => $live, 'pending' => $running && !$live, 'reason' => $why];
 }
 
 /* ------------------------------------------------------------------ */
@@ -1541,19 +1646,38 @@ function vmn_collect(array $cfg): array {
   foreach ($hostBridges as $b) $bridgeToTarget[$b['name']] = 'br:' . $b['name'];
 
   $vms = [];
+  $toTarget = fn(string $src) => $bridgeToTarget[$src] ?? (isset($nets[$src]) ? 'net:' . $src : '');
   foreach (vmn_vm_names() as $vm) {
     $state = vmn_domstate($vm);
     $ifs = vmn_domiflist($vm);
     $ips = [];
-    if ($state === 'running') $ips = vmn_domifaddr($vm, 'lease') + vmn_domifaddr($vm, 'arp');
+    // VM allumée : la configuration enregistrée peut différer (changements appliqués au prochain démarrage).
+    $next = [];
+    if ($state === 'running') {
+      $ips = vmn_domifaddr($vm, 'lease') + vmn_domifaddr($vm, 'arp');
+      foreach (vmn_domiflist($vm, true) as $i) $next[$i['mac']] = $i;
+    }
     $list = [];
+    $seen = [];
     foreach ($ifs as $if) {
       $src = $if['source'];
-      $target = $bridgeToTarget[$src] ?? (isset($nets[$src]) ? 'net:' . $src : '');
+      $seen[$if['mac']] = true;
+      $pending = '';
+      $nextTarget = '';
+      if ($state === 'running') {
+        if (!isset($next[$if['mac']])) $pending = 'remove';
+        elseif ($next[$if['mac']]['source'] !== $src) { $pending = 'move'; $nextTarget = $toTarget($next[$if['mac']]['source']) ?: $next[$if['mac']]['source']; }
+      }
       $list[] = ['mac' => $if['mac'], 'type' => $if['type'], 'source' => $src, 'model' => $if['model'],
-                 'tap' => $if['iface'], 'target' => $target,
+                 'tap' => $if['iface'], 'target' => $toTarget($src),
                  'ip' => $ips[$if['mac']] ?? ($leasesByMac[$if['mac']] ?? ($reservedByMac[$if['mac']] ?? '')),
-                 'reserved' => $reservedByMac[$if['mac']] ?? ''];
+                 'reserved' => $reservedByMac[$if['mac']] ?? '', 'pending' => $pending, 'next_target' => $nextTarget];
+    }
+    foreach ($next as $mac => $if) {
+      if (isset($seen[$mac])) continue;
+      $list[] = ['mac' => $mac, 'type' => $if['type'], 'source' => $if['source'], 'model' => $if['model'], 'tap' => '-',
+                 'target' => $toTarget($if['source']), 'ip' => $reservedByMac[$mac] ?? '', 'reserved' => $reservedByMac[$mac] ?? '',
+                 'pending' => 'add', 'next_target' => ''];
     }
     $vms[$vm] = ['id' => 'vm:' . $vm, 'name' => $vm, 'state' => $state, 'ifaces' => $list];
   }
@@ -1744,7 +1868,8 @@ try {
     case 'del_dhcp_host':    $res = vmn_del_dhcp_host($s('net'), $s('mac')); break;
     case 'add_dns_host':     $res = vmn_add_dns_host($s('net'), $s('ip'), $s('hostname')); break;
     case 'del_dns_host':     $res = vmn_del_dns_host($s('net'), $s('ip'), $s('hostname')); break;
-    case 'link_vm':          $res = vmn_link_vm((string)($data['vm'] ?? ''), $s('target'), $s('reserve_ip'), $s('model', 'virtio')); break;
+    case 'link_vm':          $res = vmn_link_vm((string)($data['vm'] ?? ''), $s('target'), $s('reserve_ip'), $s('model', 'auto')); break;
+    case 'move_vm_iface':    $res = vmn_move_vm_iface((string)($data['vm'] ?? ''), $s('mac'), $s('target'), $s('reserve_ip')); break;
     case 'unlink_vm':        $res = vmn_unlink_vm((string)($data['vm'] ?? ''), $s('mac')); break;
     case 'link_container':   $res = vmn_link_container($s('container'), $s('target'), $s('ip')); break;
     case 'unlink_container': $res = vmn_unlink_container($s('container'), $s('target')); break;
@@ -2837,6 +2962,8 @@ exit 0
 .vn-edge-uplink .vn-line { stroke-dasharray: 2 5; stroke-linecap: round; }
 .vn-edge.vn-off .vn-line { opacity: 0.45; }
 .vn-edge.vn-broken .vn-line { stroke: var(--vn-danger); stroke-dasharray: 3 4; }
+.vn-edge.vn-pending .vn-line { stroke-dasharray: 6 5; opacity: 0.8; }
+.vn-edge.vn-pending .vn-lbl { fill: var(--vn-warn); }
 .vn-edge.vn-related .vn-line { stroke-width: 3; opacity: 1; }
 .vn-edge.vn-selected .vn-line { stroke: var(--vn-accent); stroke-width: 3.5; opacity: 1; }
 .vn-lbl-bg { fill: var(--vn-card); stroke: var(--vn-border); }
@@ -2913,6 +3040,7 @@ exit 0
 .vmnet-toast { background: #2b2f35; color: #fff; padding: 10px 14px; border-radius: 8px; box-shadow: 0 6px 24px rgba(0, 0, 0, 0.3); font-size: 13px; transition: opacity 0.5s, transform 0.5s; border-left: 4px solid #6b7280; }
 .vmnet-toast-ok { border-left-color: #2fa84f; }
 .vmnet-toast-error { border-left-color: #d63b3b; }
+.vmnet-toast-warn { border-left-color: #e39b1b; }
 .vmnet-toast.vmnet-hide { opacity: 0; transform: translateY(8px); }
 ]]></INLINE>
 </FILE>
@@ -3037,7 +3165,7 @@ exit 0
     busy(true);
     try {
       const res = await VMNet.api(action, data);
-      if (okMsg) VMNet.toast(typeof okMsg === 'function' ? okMsg(res) : okMsg, 'ok');
+      if (okMsg) VMNet.say(typeof okMsg === 'function' ? okMsg(res) : okMsg);
       await VMNet.refresh();
       return res;
     } catch (e) {
@@ -3073,8 +3201,15 @@ exit 0
     if (!toastBox) { toastBox = h('div', { class: 'vmnet-toasts' }); document.body.appendChild(toastBox); }
     const t = h('div', { class: 'vmnet-toast vmnet-toast-' + (type || 'info') }, msg);
     toastBox.appendChild(t);
-    setTimeout(() => t.classList.add('vmnet-hide'), type === 'error' ? 9000 : 4000);
-    setTimeout(() => t.remove(), type === 'error' ? 9600 : 4600);
+    const long = type === 'error' || type === 'warn';
+    setTimeout(() => t.classList.add('vmnet-hide'), long ? 10000 : 4000);
+    setTimeout(() => t.remove(), long ? 10600 : 4600);
+  };
+  /** Message de réussite : texte, ou {msg, type} (« warn » pour un changement appliqué au prochain démarrage). */
+  VMNet.say = function (m) {
+    if (!m) return;
+    if (typeof m === 'object') VMNet.toast(m.msg, m.type || 'ok');
+    else VMNet.toast(m, 'ok');
   };
 
   let busyCount = 0;
@@ -3160,7 +3295,7 @@ exit 0
         }
         if (f.type === 'select') {
           input = h('select', { name: f.name, disabled: f.disabled },
-            f.options.map(o => h('option', { value: o.value, selected: String(o.value) === String(f.value) }, o.label)));
+            f.options.map(o => h('option', { value: o.value, selected: String(o.value) === String(f.value), disabled: !!o.disabled }, o.label)));
         } else if (f.type === 'checkbox') {
           input = h('input', { type: 'checkbox', name: f.name, checked: !!f.value, disabled: f.disabled });
         } else if (f.type === 'textarea') {
@@ -3205,7 +3340,7 @@ exit 0
             busy(true);
             try {
               const res = await VMNet.api(action, data);
-              if (okMsg) VMNet.toast(typeof okMsg === 'function' ? okMsg(res) : okMsg, 'ok');
+              if (okMsg) VMNet.say(typeof okMsg === 'function' ? okMsg(res) : okMsg);
               await VMNet.refresh();
               return res || true;
             } catch (e) {
@@ -3393,24 +3528,7 @@ exit 0
     const tName = VMNet.targetLabel(targetId);
     const tNet = tgt.kind === 'net' ? tgt.obj : null;
     if (tNet && !tNet.active) { VMNet.toast(`Le réseau « ${tNet.name} » est arrêté : démarrez-le d’abord.`, 'error'); return null; }
-    if (src.kind === 'vm') {
-      const running = src.obj.state === 'running';
-      const canReserve = tNet && tNet.subnet && tNet.services_by !== 'none';
-      const v = await VMNet.form({
-        title: `Relier « ${src.obj.name} » à « ${tName} »`,
-        intro: (running ? 'La VM est allumée : la carte réseau est ajoutée à chaud (et enregistrée pour les prochains démarrages).' : 'Une carte réseau sera ajoutée à la VM.') +
-          (tNet && tNet.subnet ? ` Sous-réseau : ${tNet.subnet}.` : ''),
-        fields: [
-          { name: 'model', label: 'Modèle de carte', type: 'select', value: 'virtio', options: [{ value: 'virtio', label: 'virtio (recommandé)' }, { value: 'e1000', label: 'e1000 (compatibilité)' }, { value: 'rtl8139', label: 'rtl8139 (ancien)' }] },
-          canReserve ? { name: 'fixed', label: 'Donner une IP fixe à cette VM (réservation DHCP)', type: 'checkbox', value: false } : null,
-          canReserve ? { name: 'reserve_ip', label: 'IP fixe', placeholder: n2ip(cidr(tNet.subnet).net + 10), show: v => v.fixed } : null
-        ].filter(Boolean),
-        validate: v => (v.fixed && ip2n(v.reserve_ip) === null) ? 'Adresse IP invalide.' : '',
-        submit: 'Relier',
-        send: v => ['link_vm', { vm: src.obj.name, target: targetId, model: v.model, reserve_ip: v.fixed ? v.reserve_ip : '' }, r => `VM reliée (MAC ${r.mac}).`]
-      });
-      return v || null;
-    }
+    if (src.kind === 'vm') return VMNet.dlg.addNic(src.obj, targetId);
     if (src.kind === 'ct') {
       const v = await VMNet.form({
         title: `Relier le conteneur « ${src.obj.name} » à « ${tName} »`,
@@ -3440,6 +3558,110 @@ exit 0
     }
     return null;
   };
+
+  /* ---------------- Cartes réseau des VM ---------------- */
+
+  /** Réseaux et ponts qu'une carte de VM peut rejoindre. */
+  function nicTargets(st, exclude) {
+    const opts = [{ value: '', label: 'Choisir…' }];
+    (st.networks || []).forEach(n => {
+      if ('net:' + n.name === exclude) return;
+      opts.push({ value: 'net:' + n.name, label: n.name + (n.subnet ? ' (' + n.subnet + ')' : ' (niveau 2)') + (n.active ? '' : ' — arrêté'), disabled: !n.active });
+    });
+    (st.bridges || []).forEach(b => {
+      if (b.id === exclude) return;
+      opts.push({ value: b.id, label: VMNet.targetLabel(b.id) + (b.apipa || !b.link ? ' — pas de câble' : '') });
+    });
+    return opts;
+  }
+
+  function modelOptions(vm) {
+    const cur = (vm.ifaces.find(i => i.model && i.model !== '-') || {}).model;
+    return [
+      { value: 'auto', label: cur ? `Comme les autres cartes de la VM (${cur})` : 'Automatique (virtio)' },
+      { value: 'virtio-net', label: 'virtio-net — rapide (Linux, ou Windows avec les pilotes virtio)' },
+      { value: 'e1000', label: 'e1000 — compatible partout (Windows sans pilotes virtio)' },
+      { value: 'e1000e', label: 'e1000e' },
+      { value: 'rtl8139', label: 'rtl8139 — très ancien' },
+      { value: 'vmxnet3', label: 'vmxnet3 — VM venant de VMware' }
+    ];
+  }
+
+  function canReserveOn(st, target) {
+    const n = (st.networks || []).find(x => 'net:' + x.name === target);
+    return n && n.subnet && n.services_by !== 'none' ? n : null;
+  }
+
+  const nicDone = r => r.pending
+    ? { msg: `Carte réseau ajoutée à la configuration : elle sera active au prochain démarrage de la VM (${r.reason}).`, type: 'warn' }
+    : `Carte réseau ajoutée (${r.model}, MAC ${r.mac}).`;
+
+  /** Ajouter une carte réseau à une VM (target facultatif : réseau déjà choisi, par glisser-déposer). */
+  VMNet.dlg.addNic = async function (vm, target) {
+    const st = VMNet.state || {};
+    const running = vm.state === 'running';
+    const v = await VMNet.form({
+      title: `Nouvelle carte réseau pour « ${vm.name} »`,
+      intro: running
+        ? 'La VM est allumée : la carte est branchée à chaud si la VM le permet. Sinon (machine q35 sans emplacement libre, GPU en passthrough…), elle est enregistrée et sera active au prochain démarrage de la VM.'
+        : 'La carte sera active au prochain démarrage de la VM.',
+      fields: [
+        { name: 'target', label: 'Réseau', type: 'select', value: target || '', options: nicTargets(st, '') },
+        { name: 'model', label: 'Modèle de carte', type: 'select', value: 'auto', options: modelOptions(vm),
+          help: 'Windows sans pilotes virtio ne verra pas une carte virtio : choisissez alors e1000.' },
+        { name: 'fixed', label: 'Donner une IP fixe à cette carte (réservation DHCP)', type: 'checkbox', value: false, show: v => !!canReserveOn(st, v.target) },
+        { name: 'reserve_ip', label: 'IP fixe', placeholder: 'ex. 10.10.10.20', show: v => v.fixed && !!canReserveOn(st, v.target) }
+      ],
+      change: (v, ui) => {
+        const n = canReserveOn(st, v.target);
+        if (n) ui.placeholder('reserve_ip', n2ip(cidr(n.subnet).net + 10));
+      },
+      validate: v => {
+        if (!v.target) return 'Choisissez un réseau.';
+        if (v.fixed && canReserveOn(st, v.target) && ip2n(v.reserve_ip) === null) return 'Adresse IP invalide.';
+        return '';
+      },
+      submit: 'Ajouter la carte',
+      send: v => ['link_vm', { vm: vm.name, target: v.target, model: v.model, reserve_ip: v.fixed && canReserveOn(st, v.target) ? v.reserve_ip : '' }, nicDone]
+    });
+    return v || null;
+  };
+
+  /** Changer le réseau d'une carte existante (même MAC, même modèle). */
+  VMNet.dlg.moveNic = async function (vm, iface) {
+    const st = VMNet.state || {};
+    const running = vm.state === 'running';
+    const from = VMNet.targetLabel(iface.target || iface.source);
+    const v = await VMNet.form({
+      title: `Changer le réseau de la carte ${iface.mac}`,
+      intro: `« ${vm.name} » : la carte passe de « ${from} » au réseau choisi. Elle garde son adresse MAC et son modèle.` +
+        (running ? ' La VM est allumée : le changement est fait à chaud si possible, sinon au prochain démarrage.' : ''),
+      fields: [
+        { name: 'target', label: 'Nouveau réseau', type: 'select', value: '', options: nicTargets(st, iface.target) },
+        { name: 'fixed', label: 'Donner une IP fixe à cette carte dans le nouveau réseau', type: 'checkbox', value: false, show: v => !!canReserveOn(st, v.target) },
+        { name: 'reserve_ip', label: 'IP fixe', placeholder: 'ex. 10.10.10.20', show: v => v.fixed && !!canReserveOn(st, v.target) }
+      ],
+      change: (v, ui) => {
+        const n = canReserveOn(st, v.target);
+        if (n) ui.placeholder('reserve_ip', n2ip(cidr(n.subnet).net + 10));
+      },
+      validate: v => {
+        if (!v.target) return 'Choisissez le nouveau réseau.';
+        if (v.fixed && canReserveOn(st, v.target) && ip2n(v.reserve_ip) === null) return 'Adresse IP invalide.';
+        return '';
+      },
+      submit: 'Changer de réseau',
+      send: v => ['move_vm_iface', { vm: vm.name, mac: iface.mac, target: v.target, reserve_ip: v.fixed && canReserveOn(st, v.target) ? v.reserve_ip : '' },
+        r => r.pending ? { msg: `Changement enregistré : la carte passera sur le nouveau réseau au prochain démarrage de la VM (${r.reason}).`, type: 'warn' }
+          : 'Carte déplacée sur le nouveau réseau.']
+    });
+    return v || null;
+  };
+
+  /** Libellé d'un changement de carte pas encore appliqué (VM allumée). */
+  VMNet.pendingText = i => i.pending === 'add' ? 'au prochain démarrage'
+    : i.pending === 'remove' ? 'retirée au prochain démarrage'
+    : i.pending === 'move' ? '→ ' + VMNet.targetLabel(i.next_target) + ' au prochain démarrage' : '';
 
   /* ---------------- Frontends (proxy nginx) ---------------- */
 
@@ -3730,8 +3952,9 @@ exit 0
       return VMNet.act.netOp(n, 'stop');
   };
   VMNet.act.unlinkVm = async (vm, iface) => {
-    if (await VMNet.confirm('Déconnecter la VM', `Retirer la carte réseau ${iface.mac} de « ${vm.name} » (réseau ${VMNet.targetLabel(iface.target || iface.source)}) ?`, true))
-      return VMNet.run('unlink_vm', { vm: vm.name, mac: iface.mac }, 'Carte réseau retirée.');
+    if (await VMNet.confirm('Retirer la carte réseau', `Retirer la carte réseau ${iface.mac} de « ${vm.name} » (réseau ${VMNet.targetLabel(iface.target || iface.source)}) ?`, true))
+      return VMNet.run('unlink_vm', { vm: vm.name, mac: iface.mac },
+        r => r.pending ? { msg: `Retrait enregistré : la carte disparaîtra au prochain démarrage de la VM (${r.reason}).`, type: 'warn' } : 'Carte réseau retirée.');
   };
   VMNet.act.unlinkCt = async (ct, link) => {
     if (await VMNet.confirm('Déconnecter le conteneur', `Retirer « ${ct.name} » du réseau ${VMNet.targetLabel(link.target)} ?`, true))
@@ -3837,7 +4060,11 @@ exit 0
     });
     (st.vms || []).forEach(vm => vm.ifaces.forEach(i => {
       if (i.target && nodes.has(i.target))
-        edges.push({ id: 'e:vm:' + vm.id + '>' + i.mac, from: vm.id, to: i.target, kind: 'vm', label: i.ip || '', off: vm.state !== 'running', data: { vm, iface: i } });
+        edges.push({ id: 'e:vm:' + vm.id + '>' + i.mac, from: vm.id, to: i.target, kind: 'vm', label: i.ip || (i.pending === 'add' ? 'au redémarrage' : ''),
+                     off: vm.state !== 'running', pending: !!i.pending, data: { vm, iface: i } });
+        // Carte qui changera de réseau au prochain démarrage : lien en pointillés vers le futur réseau.
+        if (i.pending === 'move' && i.next_target && nodes.has(i.next_target) && i.next_target !== i.target)
+          edges.push({ id: 'e:vmnext:' + vm.id + '>' + i.mac, from: vm.id, to: i.next_target, kind: 'vm', label: 'au redémarrage', pending: true, data: { vm, iface: i } });
     }));
     (st.containers || []).forEach(c => c.links.forEach(l => {
       if (nodes.has(c.id) && nodes.has(l.target))
@@ -4041,7 +4268,7 @@ exit 0
       labelBoxes.push(best);
       mid = best.m;
     }
-    const g = s('g', { class: `vn-edge vn-edge-${e.kind}` + (e.broken ? ' vn-broken' : '') + (e.off ? ' vn-off' : ''), 'data-edge': e.id });
+    const g = s('g', { class: `vn-edge vn-edge-${e.kind}` + (e.broken ? ' vn-broken' : '') + (e.off ? ' vn-off' : '') + (e.pending ? ' vn-pending' : ''), 'data-edge': e.id });
     g.append(s('path', { class: 'vn-hit', d }), s('path', { class: 'vn-line', d }));
     if (e.label) {
       const w = e.label.length * 6.2 + 10;
@@ -4275,9 +4502,11 @@ exit 0
         const { vm, iface } = e.data;
         const n = netOf(iface.target);
         parts.push(kv('VM', vm.name), kv('Réseau', V.targetLabel(iface.target)), kv('MAC', iface.mac), kv('IP', iface.ip || '—'), kv('Modèle', iface.model),
-          h('div', { class: 'vmnet-actions' },
+          iface.pending ? h('p', { class: 'vmnet-warn-box' }, 'En attente : ' + V.pendingText(iface) + '. La VM est allumée et ne permet pas ce changement à chaud : redémarrez-la pour l’appliquer.') : null,
+          iface.pending === 'remove' ? null : h('div', { class: 'vmnet-actions' },
             n && n.services_by !== 'none' && !n.dhcp.hosts.some(r => r.mac === iface.mac) ? btn('Donner une IP fixe', () => V.dlg.addReservation(n, iface.mac, vm.name.toLowerCase().replace(/[^a-z0-9-]+/g, '-'))) : null,
-            btn('Déconnecter', () => V.act.unlinkVm(vm, iface), 'vmnet-danger')));
+            btn('Changer de réseau', () => V.dlg.moveNic(vm, iface)),
+            btn('Retirer la carte', () => V.act.unlinkVm(vm, iface), 'vmnet-danger')));
       } else if (e.kind === 'ct') {
         const { ct, link } = e.data;
         parts.push(kv('Conteneur', ct.name), kv('Réseau', V.targetLabel(link.target)), kv('IP', link.ip || 'automatique'),
@@ -4336,13 +4565,15 @@ exit 0
       o.ifaces.forEach(i => {
         const net = netOf(i.target);
         parts.push(h('div', { class: 'vmnet-card' },
-          kv('Réseau', V.targetLabel(i.target || i.source)), kv('MAC', i.mac), kv('IP', i.ip || '—'),
-          h('div', { class: 'vmnet-actions' },
+          kv('Réseau', V.targetLabel(i.target || i.source)), kv('MAC', i.mac), kv('Modèle', i.model && i.model !== '-' ? i.model : '—'), kv('IP', i.ip || '—'),
+          i.pending ? h('p', { class: 'vmnet-warn-box' }, 'En attente : ' + V.pendingText(i) + ' (la VM est allumée et ne permet pas ce changement à chaud).') : null,
+          i.pending === 'remove' ? null : h('div', { class: 'vmnet-actions' },
             net && net.services_by !== 'none' && !net.dhcp.hosts.some(r => r.mac === i.mac) ? btn('IP fixe', () => V.dlg.addReservation(net, i.mac, o.name.toLowerCase().replace(/[^a-z0-9-]+/g, '-'))) : null,
+            btn('Changer de réseau', () => V.dlg.moveNic(o, i)),
             btn('Retirer', () => V.act.unlinkVm(o, i), 'vmnet-danger-text'))));
       });
       if (!o.ifaces.length) parts.push(h('p', { class: 'vmnet-muted' }, 'Aucune carte réseau.'));
-      parts.push(linkPicker(n), ...frontendsOf(o.id));
+      parts.push(h('div', { class: 'vmnet-actions' }, btn('+ Carte réseau', () => V.dlg.addNic(o), 'vmnet-primary')), ...frontendsOf(o.id));
     } else if (n.kind === 'ct') {
       parts.push(h('h4', { class: 'vmnet-h4' }, o.name), kv('État', o.state), kv('Image', o.image),
         kv('Réseaux Docker', o.network_mode === 'host' ? 'hôte (host)' : (o.docker_networks.join(', ') || '—')),
@@ -4574,11 +4805,15 @@ exit 0
       h('td', null, h('strong', null, vm.name)),
       h('td', null, vm.state === 'running' ? badge('allumée', 'vmnet-on') : badge(vm.state === 'shut off' ? 'éteinte' : vm.state, 'vmnet-off')),
       h('td', null, vm.ifaces.length ? vm.ifaces.map(i => h('div', { class: 'vmnet-iface' },
-        h('span', null, V.targetLabel(i.target || i.source)), ' ', h('span', { class: 'vmnet-mono vmnet-muted' }, i.mac), i.ip ? h('span', { class: 'vmnet-mono' }, ' · ' + i.ip) : null,
-        ' ', h('button', { type: 'button', class: 'vmnet-link-btn vmnet-danger-text', onclick: () => V.act.unlinkVm(vm, i) }, 'retirer'))) : h('span', { class: 'vmnet-muted' }, 'aucune carte réseau')),
-      h('td', { class: 'vmnet-right' }, linkSelect(st, vm.id))));
+        h('span', null, V.targetLabel(i.target || i.source)), ' ', h('span', { class: 'vmnet-mono vmnet-muted' }, i.mac),
+        h('span', { class: 'vmnet-muted vmnet-small' }, ' ' + (i.model && i.model !== '-' ? i.model : '')),
+        i.ip ? h('span', { class: 'vmnet-mono' }, ' · ' + i.ip) : null,
+        i.pending ? badge(V.pendingText(i), 'vmnet-warn', 'La VM est allumée : ce changement sera appliqué à son prochain démarrage.') : null,
+        ' ', i.pending === 'remove' ? null : h('button', { type: 'button', class: 'vmnet-link-btn', onclick: () => V.dlg.moveNic(vm, i) }, 'changer de réseau'),
+        ' ', i.pending === 'remove' ? null : h('button', { type: 'button', class: 'vmnet-link-btn vmnet-danger-text', onclick: () => V.act.unlinkVm(vm, i) }, 'retirer'))) : h('span', { class: 'vmnet-muted' }, 'aucune carte réseau')),
+      h('td', { class: 'vmnet-right' }, btn('+ Carte réseau', () => V.dlg.addNic(vm), 'vmnet-primary'))));
     const vmTable = vmRows.length ? h('table', { class: 'vmnet-table' },
-      h('thead', null, h('tr', null, h('th', null, 'VM'), h('th', null, 'État'), h('th', null, 'Cartes réseau'), h('th', null, 'Relier à'))),
+      h('thead', null, h('tr', null, h('th', null, 'VM'), h('th', null, 'État'), h('th', null, 'Cartes réseau'), h('th'))),
       h('tbody', null, vmRows)) : h('p', { class: 'vmnet-muted' }, 'Aucune VM.');
 
     const cts = st.containers || [];

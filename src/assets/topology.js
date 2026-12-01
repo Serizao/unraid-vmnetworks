@@ -72,7 +72,11 @@
     });
     (st.vms || []).forEach(vm => vm.ifaces.forEach(i => {
       if (i.target && nodes.has(i.target))
-        edges.push({ id: 'e:vm:' + vm.id + '>' + i.mac, from: vm.id, to: i.target, kind: 'vm', label: i.ip || '', off: vm.state !== 'running', data: { vm, iface: i } });
+        edges.push({ id: 'e:vm:' + vm.id + '>' + i.mac, from: vm.id, to: i.target, kind: 'vm', label: i.ip || (i.pending === 'add' ? 'au redémarrage' : ''),
+                     off: vm.state !== 'running', pending: !!i.pending, data: { vm, iface: i } });
+        // Carte qui changera de réseau au prochain démarrage : lien en pointillés vers le futur réseau.
+        if (i.pending === 'move' && i.next_target && nodes.has(i.next_target) && i.next_target !== i.target)
+          edges.push({ id: 'e:vmnext:' + vm.id + '>' + i.mac, from: vm.id, to: i.next_target, kind: 'vm', label: 'au redémarrage', pending: true, data: { vm, iface: i } });
     }));
     (st.containers || []).forEach(c => c.links.forEach(l => {
       if (nodes.has(c.id) && nodes.has(l.target))
@@ -276,7 +280,7 @@
       labelBoxes.push(best);
       mid = best.m;
     }
-    const g = s('g', { class: `vn-edge vn-edge-${e.kind}` + (e.broken ? ' vn-broken' : '') + (e.off ? ' vn-off' : ''), 'data-edge': e.id });
+    const g = s('g', { class: `vn-edge vn-edge-${e.kind}` + (e.broken ? ' vn-broken' : '') + (e.off ? ' vn-off' : '') + (e.pending ? ' vn-pending' : ''), 'data-edge': e.id });
     g.append(s('path', { class: 'vn-hit', d }), s('path', { class: 'vn-line', d }));
     if (e.label) {
       const w = e.label.length * 6.2 + 10;
@@ -510,9 +514,11 @@
         const { vm, iface } = e.data;
         const n = netOf(iface.target);
         parts.push(kv('VM', vm.name), kv('Réseau', V.targetLabel(iface.target)), kv('MAC', iface.mac), kv('IP', iface.ip || '—'), kv('Modèle', iface.model),
-          h('div', { class: 'vmnet-actions' },
+          iface.pending ? h('p', { class: 'vmnet-warn-box' }, 'En attente : ' + V.pendingText(iface) + '. La VM est allumée et ne permet pas ce changement à chaud : redémarrez-la pour l’appliquer.') : null,
+          iface.pending === 'remove' ? null : h('div', { class: 'vmnet-actions' },
             n && n.services_by !== 'none' && !n.dhcp.hosts.some(r => r.mac === iface.mac) ? btn('Donner une IP fixe', () => V.dlg.addReservation(n, iface.mac, vm.name.toLowerCase().replace(/[^a-z0-9-]+/g, '-'))) : null,
-            btn('Déconnecter', () => V.act.unlinkVm(vm, iface), 'vmnet-danger')));
+            btn('Changer de réseau', () => V.dlg.moveNic(vm, iface)),
+            btn('Retirer la carte', () => V.act.unlinkVm(vm, iface), 'vmnet-danger')));
       } else if (e.kind === 'ct') {
         const { ct, link } = e.data;
         parts.push(kv('Conteneur', ct.name), kv('Réseau', V.targetLabel(link.target)), kv('IP', link.ip || 'automatique'),
@@ -571,13 +577,15 @@
       o.ifaces.forEach(i => {
         const net = netOf(i.target);
         parts.push(h('div', { class: 'vmnet-card' },
-          kv('Réseau', V.targetLabel(i.target || i.source)), kv('MAC', i.mac), kv('IP', i.ip || '—'),
-          h('div', { class: 'vmnet-actions' },
+          kv('Réseau', V.targetLabel(i.target || i.source)), kv('MAC', i.mac), kv('Modèle', i.model && i.model !== '-' ? i.model : '—'), kv('IP', i.ip || '—'),
+          i.pending ? h('p', { class: 'vmnet-warn-box' }, 'En attente : ' + V.pendingText(i) + ' (la VM est allumée et ne permet pas ce changement à chaud).') : null,
+          i.pending === 'remove' ? null : h('div', { class: 'vmnet-actions' },
             net && net.services_by !== 'none' && !net.dhcp.hosts.some(r => r.mac === i.mac) ? btn('IP fixe', () => V.dlg.addReservation(net, i.mac, o.name.toLowerCase().replace(/[^a-z0-9-]+/g, '-'))) : null,
+            btn('Changer de réseau', () => V.dlg.moveNic(o, i)),
             btn('Retirer', () => V.act.unlinkVm(o, i), 'vmnet-danger-text'))));
       });
       if (!o.ifaces.length) parts.push(h('p', { class: 'vmnet-muted' }, 'Aucune carte réseau.'));
-      parts.push(linkPicker(n), ...frontendsOf(o.id));
+      parts.push(h('div', { class: 'vmnet-actions' }, btn('+ Carte réseau', () => V.dlg.addNic(o), 'vmnet-primary')), ...frontendsOf(o.id));
     } else if (n.kind === 'ct') {
       parts.push(h('h4', { class: 'vmnet-h4' }, o.name), kv('État', o.state), kv('Image', o.image),
         kv('Réseaux Docker', o.network_mode === 'host' ? 'hôte (host)' : (o.docker_networks.join(', ') || '—')),

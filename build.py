@@ -74,6 +74,12 @@ def main() -> None:
 - Routeur virtuel (DHCP, DNS, NAT, routage entre réseaux)
 - Vue graphique avec glisser-relier
 
+###2026.12.01
+- Cartes réseau des VM : si la VM allumée ne permet pas le branchement à chaud (q35 sans emplacement libre, passthrough…), la carte est enregistrée et active au prochain démarrage au lieu d'échouer
+- Nouvelle carte : même modèle que les autres cartes de la VM par défaut (virtio-net, e1000…)
+- Changer le réseau d'une carte existante (même MAC)
+- Changements en attente affichés (« au prochain démarrage »)
+
 ###2026.11.30.3
 - Ports Docker : retirer la publication d'un port (proposé à la création d'un frontend, ou à la main) et la remettre (proposé à la suppression du frontend, ou à la main)
 

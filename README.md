@@ -65,6 +65,12 @@ Tant qu'Unraid est connecté en Wi-Fi, `br0` n'a pas de câble : les VM ne peuve
 
 Depuis votre Mac, les VM d'un réseau NAT ne sont pas joignables directement. Passez par Unraid (VNC dans l'interface) ou utilisez un réseau « Routé » avec une route sur votre box.
 
+## Cartes réseau des VM
+
+- **Ajouter une carte** : bouton **+ Carte réseau** d'une VM, ou glisser le **+** de la VM sur un réseau dans la Topologie. La carte prend par défaut le même modèle que les autres cartes de la VM (`virtio-net` pour une VM créée par Unraid). Choisissez `e1000` pour un Windows sans pilotes virtio.
+- **Changer de réseau** : chaque carte a un bouton « changer de réseau ». Elle garde son adresse MAC et son modèle, et ses anciennes réservations DHCP sont retirées.
+- **VM allumée** : le changement est fait à chaud quand la VM le permet. Les machines q35 n'ont souvent plus d'emplacement PCIe libre, surtout avec un GPU en passthrough. Dans ce cas, le changement est enregistré dans la configuration de la VM et appliqué à son prochain démarrage. Il apparaît en attendant avec la mention « au prochain démarrage », et en pointillés dans la Topologie.
+
 ## Frontends (proxy nginx)
 
 ![Onglet Frontends](docs/frontends.png)

@@ -428,8 +428,8 @@ function vmn_domstate(string $vm): string {
   return trim(vmn_run(['virsh', 'domstate', $vm]));
 }
 
-function vmn_domiflist(string $vm): array {
-  $out = vmn_run(['virsh', 'domiflist', $vm], $rc);
+function vmn_domiflist(string $vm, bool $inactive = false): array {
+  $out = vmn_run(array_merge(['virsh', 'domiflist'], $inactive ? ['--inactive'] : [], [$vm]), $rc);
   $r = [];
   if ($rc !== 0) return $r;
   $past = false;
@@ -1059,10 +1059,31 @@ function vmn_resolve_target(string $target, array $cfg): array {
   throw new VmnError("Cible de connexion inconnue.");
 }
 
-function vmn_link_vm(string $vm, string $target, string $reserveIp = '', string $model = 'virtio'): array {
+/** Modèle des cartes réseau déjà présentes dans la VM (la nouvelle carte utilisera les mêmes pilotes). */
+function vmn_vm_default_model(string $vm): string {
+  foreach (vmn_domiflist($vm) as $i) if ($i['model'] !== '' && $i['model'] !== '-') return $i['model'];
+  return 'virtio';
+}
+
+/** Explication lisible d'un échec de branchement à chaud. */
+function vmn_hotplug_reason(string $out): string {
+  if (stripos($out, 'No more available PCI slots') !== false || stripos($out, 'no free') !== false)
+    return "la VM n'a plus d'emplacement PCI libre pour un branchement à chaud";
+  if (stripos($out, 'not supported') !== false || stripos($out, 'unsupported') !== false)
+    return "la VM ne permet pas ce changement à chaud";
+  $l = trim(preg_replace('/^error:\s*/mi', '', explode("\n", trim($out))[0] ?? ''));
+  return $l !== '' ? $l : 'refus de libvirt';
+}
+
+/**
+ * Ajoute une carte réseau à la VM. Allumée : branchement à chaud si possible ; sinon (machine q35 sans
+ * emplacement libre, passthrough…) la carte est ajoutée à la configuration et sera active au prochain démarrage.
+ */
+function vmn_link_vm(string $vm, string $target, string $reserveIp = '', string $model = 'auto'): array {
   $cfg = vmn_cfg_load();
   if (!vmn_vm_exists($vm)) throw new VmnError("VM introuvable : $vm");
-  if (!in_array($model, ['virtio', 'virtio-net', 'e1000', 'e1000e', 'rtl8139', 'vmxnet3'], true)) $model = 'virtio';
+  if ($model === '' || $model === 'auto') $model = vmn_vm_default_model($vm);
+  if (!in_array($model, ['virtio', 'virtio-net', 'virtio-transitional', 'e1000', 'e1000e', 'rtl8139', 'vmxnet3'], true)) $model = 'virtio';
   $t = vmn_resolve_target($target, $cfg);
   $mac = vmn_random_mac();
   $running = vmn_domstate($vm) === 'running';
@@ -1071,27 +1092,105 @@ function vmn_link_vm(string $vm, string $target, string $reserveIp = '', string 
     vmn_ip2int($reserveIp);
     vmn_ip_conflicts($t['net'], $reserveIp);
   }
-  vmn_must(['virsh', 'attach-interface', '--domain', $vm, '--type', 'bridge', '--source', $t['bridge'],
-            '--model', $model, '--mac', $mac, '--config', ...($running ? ['--live'] : [])],
-    "Connexion de la VM « $vm »");
+  $base = ['virsh', 'attach-interface', '--domain', $vm, '--type', 'bridge', '--source', $t['bridge'],
+           '--model', $model, '--mac', $mac, '--config'];
+  $live = false;
+  $why = '';
+  if ($running) {
+    $out = vmn_run(array_merge($base, ['--live']), $rc);
+    if ($rc === 0) $live = true;
+    else $why = vmn_hotplug_reason($out);
+  }
+  if (!$live) vmn_must($base, "Ajout d'une carte réseau à « $vm »");
   if ($reserveIp !== '') vmn_add_dhcp_host($t['net']['name'], $mac, $reserveIp, vmn_hostname_from($vm));
-  vmn_log("VM reliée: $vm -> {$t['bridge']} ($mac)");
-  return ['vm' => $vm, 'mac' => $mac, 'bridge' => $t['bridge'], 'live' => $running];
+  vmn_log("VM reliée: $vm -> {$t['bridge']} ($mac, $model" . ($running && !$live ? ", au prochain démarrage : $why" : '') . ")");
+  return ['vm' => $vm, 'mac' => $mac, 'bridge' => $t['bridge'], 'model' => $model, 'live' => $live,
+          'pending' => $running && !$live, 'reason' => $why];
+}
+
+/**
+ * Change le réseau d'une carte existante (même adresse MAC, même modèle).
+ * Allumée : à chaud si libvirt le permet, sinon au prochain démarrage de la VM.
+ */
+function vmn_move_vm_iface(string $vm, string $mac, string $target, string $reserveIp = ''): array {
+  $cfg = vmn_cfg_load();
+  if (!vmn_vm_exists($vm)) throw new VmnError("VM introuvable : $vm");
+  $mac = vmn_valid_mac($mac);
+  $t = vmn_resolve_target($target, $cfg);
+  if ($reserveIp !== '') {
+    if (!$t['net'] || $t['net']['subnet'] === '') throw new VmnError("Ce réseau ne gère pas de réservations DHCP.");
+    vmn_ip2int($reserveIp);
+    vmn_ip_conflicts($t['net'], $reserveIp);
+  }
+  $xml = vmn_must(['virsh', 'dumpxml', '--inactive', $vm], "Lecture de la configuration de « $vm »");
+  $d = new DOMDocument();
+  $prev = libxml_use_internal_errors(true);
+  $ok = $d->loadXML($xml);
+  libxml_use_internal_errors($prev);
+  if (!$ok) throw new VmnError("Configuration de « $vm » illisible.");
+  $xp = new DOMXPath($d);
+  $if = null;
+  foreach ($xp->query('/domain/devices/interface') as $n) {
+    if (strtolower($xp->evaluate('string(mac/@address)', $n)) === $mac) $if = $n;
+  }
+  if (!$if) throw new VmnError("Carte $mac introuvable dans la configuration de « $vm ».");
+  $old = $if->getAttribute('type') === 'network' ? $xp->evaluate('string(source/@network)', $if) : $xp->evaluate('string(source/@bridge)', $if);
+  if ($if->getAttribute('type') === 'bridge' && $old === $t['bridge']) throw new VmnError("Cette carte est déjà sur ce réseau.");
+  // Nouvelle source : pont du réseau choisi. On retire ce qui ne vaut que pour l'ancienne (portgroup, virtualport, target).
+  foreach (['source', 'virtualport', 'target', 'vlan'] as $tag) foreach (iterator_to_array($xp->query($tag, $if)) as $x) $if->removeChild($x);
+  $if->setAttribute('type', 'bridge');
+  $src = $d->createElement('source');
+  $src->setAttribute('bridge', $t['bridge']);
+  $macEl = $xp->query('mac', $if)->item(0);
+  $if->insertBefore($src, $macEl ? $macEl->nextSibling : $if->firstChild);
+  $file = vmn_tmpfile($d->saveXML($if));
+  $running = vmn_domstate($vm) === 'running';
+  $live = false;
+  $why = '';
+  try {
+    if ($running) {
+      $out = vmn_run(['virsh', 'update-device', $vm, $file, '--config', '--live'], $rc);
+      if ($rc === 0) $live = true;
+      else $why = vmn_hotplug_reason($out);
+    }
+    if (!$live) vmn_must(['virsh', 'update-device', $vm, $file, '--config'], "Changement de réseau de la carte $mac");
+  } finally {
+    @unlink($file);
+  }
+  // Les réservations de l'ancien réseau ne valent plus.
+  vmn_forget_mac($mac);
+  if ($reserveIp !== '') vmn_add_dhcp_host($t['net']['name'], $mac, $reserveIp, vmn_hostname_from($vm));
+  vmn_log("VM $vm : carte $mac déplacée de $old vers {$t['bridge']}" . ($running && !$live ? " (au prochain démarrage : $why)" : ''));
+  return ['vm' => $vm, 'mac' => $mac, 'from' => $old, 'bridge' => $t['bridge'], 'live' => $live,
+          'pending' => $running && !$live, 'reason' => $why];
 }
 
 function vmn_unlink_vm(string $vm, string $mac): array {
   if (!vmn_vm_exists($vm)) throw new VmnError("VM introuvable : $vm");
   $mac = vmn_valid_mac($mac);
   $if = null;
-  foreach (vmn_domiflist($vm) as $i) if ($i['mac'] === $mac) $if = $i;
+  // Configuration enregistrée d'abord (une carte « au prochain démarrage » n'est pas encore branchée).
+  foreach (array_merge(vmn_domiflist($vm), vmn_domiflist($vm, true)) as $i) if ($i['mac'] === $mac) $if = $i;
   if (!$if) throw new VmnError("Interface $mac introuvable sur la VM.");
   $type = $if['type'] === 'network' ? 'network' : 'bridge';
   $running = vmn_domstate($vm) === 'running';
-  vmn_must(['virsh', 'detach-interface', '--domain', $vm, '--type', $type, '--mac', $mac, '--config', ...($running ? ['--live'] : [])],
-    "Déconnexion de la VM « $vm »");
+  $base = ['virsh', 'detach-interface', '--domain', $vm, '--type', $type, '--mac', $mac, '--config'];
+  $live = false;
+  $why = '';
+  if ($running) {
+    $out = vmn_run(array_merge($base, ['--live']), $rc);
+    if ($rc === 0) $live = true;
+    else $why = vmn_hotplug_reason($out);
+  }
+  if (!$live) {
+    $out = vmn_run($base, $rc);
+    // Carte déjà absente de la configuration (retrait déjà enregistré) : rien d'autre à faire.
+    if ($rc !== 0 && in_array($mac, array_column(vmn_domiflist($vm, true), 'mac'), true))
+      throw new VmnError("Déconnexion de la VM « $vm » : " . trim(preg_replace('/^error:\s*/mi', '', $out)));
+  }
   vmn_forget_mac($mac);
-  vmn_log("VM déconnectée: $vm ($mac)");
-  return ['vm' => $vm, 'mac' => $mac];
+  vmn_log("VM déconnectée: $vm ($mac)" . ($running && !$live ? " au prochain démarrage : $why" : ''));
+  return ['vm' => $vm, 'mac' => $mac, 'live' => $live, 'pending' => $running && !$live, 'reason' => $why];
 }
 
 /* ------------------------------------------------------------------ */
@@ -1463,19 +1562,38 @@ function vmn_collect(array $cfg): array {
   foreach ($hostBridges as $b) $bridgeToTarget[$b['name']] = 'br:' . $b['name'];
 
   $vms = [];
+  $toTarget = fn(string $src) => $bridgeToTarget[$src] ?? (isset($nets[$src]) ? 'net:' . $src : '');
   foreach (vmn_vm_names() as $vm) {
     $state = vmn_domstate($vm);
     $ifs = vmn_domiflist($vm);
     $ips = [];
-    if ($state === 'running') $ips = vmn_domifaddr($vm, 'lease') + vmn_domifaddr($vm, 'arp');
+    // VM allumée : la configuration enregistrée peut différer (changements appliqués au prochain démarrage).
+    $next = [];
+    if ($state === 'running') {
+      $ips = vmn_domifaddr($vm, 'lease') + vmn_domifaddr($vm, 'arp');
+      foreach (vmn_domiflist($vm, true) as $i) $next[$i['mac']] = $i;
+    }
     $list = [];
+    $seen = [];
     foreach ($ifs as $if) {
       $src = $if['source'];
-      $target = $bridgeToTarget[$src] ?? (isset($nets[$src]) ? 'net:' . $src : '');
+      $seen[$if['mac']] = true;
+      $pending = '';
+      $nextTarget = '';
+      if ($state === 'running') {
+        if (!isset($next[$if['mac']])) $pending = 'remove';
+        elseif ($next[$if['mac']]['source'] !== $src) { $pending = 'move'; $nextTarget = $toTarget($next[$if['mac']]['source']) ?: $next[$if['mac']]['source']; }
+      }
       $list[] = ['mac' => $if['mac'], 'type' => $if['type'], 'source' => $src, 'model' => $if['model'],
-                 'tap' => $if['iface'], 'target' => $target,
+                 'tap' => $if['iface'], 'target' => $toTarget($src),
                  'ip' => $ips[$if['mac']] ?? ($leasesByMac[$if['mac']] ?? ($reservedByMac[$if['mac']] ?? '')),
-                 'reserved' => $reservedByMac[$if['mac']] ?? ''];
+                 'reserved' => $reservedByMac[$if['mac']] ?? '', 'pending' => $pending, 'next_target' => $nextTarget];
+    }
+    foreach ($next as $mac => $if) {
+      if (isset($seen[$mac])) continue;
+      $list[] = ['mac' => $mac, 'type' => $if['type'], 'source' => $if['source'], 'model' => $if['model'], 'tap' => '-',
+                 'target' => $toTarget($if['source']), 'ip' => $reservedByMac[$mac] ?? '', 'reserved' => $reservedByMac[$mac] ?? '',
+                 'pending' => 'add', 'next_target' => ''];
     }
     $vms[$vm] = ['id' => 'vm:' . $vm, 'name' => $vm, 'state' => $state, 'ifaces' => $list];
   }
