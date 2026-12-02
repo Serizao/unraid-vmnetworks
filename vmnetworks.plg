@@ -2,7 +2,7 @@
 <!DOCTYPE PLUGIN [
 <!ENTITY name      "vmnetworks">
 <!ENTITY author    "vmnetworks">
-<!ENTITY version   "2026.12.01">
+<!ENTITY version   "2026.12.01.2">
 <!ENTITY launch    "VMNetworks">
 <!ENTITY pluginURL "https://raw.githubusercontent.com/Serizao/unraid-vmnetworks/main/vmnetworks.plg">
 <!ENTITY plugdir   "/usr/local/emhttp/plugins/&name;">
@@ -18,6 +18,15 @@
 - Ponts et VLAN d'Unraid, liens VM et conteneurs Docker
 - Routeur virtuel (DHCP, DNS, NAT, routage entre réseaux)
 - Vue graphique avec glisser-relier
+
+###2026.12.01.2
+- Ajout de carte réseau : tous les ponts sont proposés, comme dans Unraid, y compris wlan0 en « Wi-Fi direct » (IP fixe, une VM allumée à la fois, IP déclarée automatiquement sur shim-wlan0)
+- br0 sans câble choisissable (avec un avertissement) ; nom du pont affiché pour les réseaux libvirt
+- Topologie : glisser une VM sur « LAN / Internet » la branche en Wi-Fi direct
+
+###2026.12.01.1
+- Nouveau type « Réseau local (Wi-Fi) » : les VM ont leur propre IP sur le réseau local alors qu'Unraid est en Wi-Fi (plage routée + proxy ARP)
+- Ajout de carte : réseau local proposé en premier, br0 grisé quand il n'a pas de câble
 
 ###2026.12.01
 - Cartes réseau des VM : si la VM allumée ne permet pas le branchement à chaud (q35 sans emplacement libre, passthrough…), la carte est enregistrée et active au prochain démarrage au lieu d'échouer
@@ -149,7 +158,7 @@ function vmn_tmpfile(string $content): string {
 /* ------------------------------------------------------------------ */
 
 function vmn_cfg_default(): array {
-  return ['version' => 1, 'layout' => [], 'networks' => [], 'docker_links' => [], 'routers' => [], 'proxy' => vmn_proxy_default(), 'unpublished' => []];
+  return ['version' => 1, 'layout' => [], 'networks' => [], 'docker_links' => [], 'routers' => [], 'proxy' => vmn_proxy_default(), 'unpublished' => [], 'wifi_vms' => []];
 }
 
 function vmn_cfg_load(): array {
@@ -158,7 +167,7 @@ function vmn_cfg_load(): array {
     $j = json_decode((string)file_get_contents(VMN_CFG_FILE), true);
     if (is_array($j)) $cfg = array_replace($cfg, $j);
   }
-  foreach (['layout', 'networks', 'docker_links', 'routers', 'proxy', 'unpublished'] as $k) {
+  foreach (['layout', 'networks', 'docker_links', 'routers', 'proxy', 'unpublished', 'wifi_vms'] as $k) {
     if (!is_array($cfg[$k] ?? null)) $cfg[$k] = [];
   }
   $cfg['proxy'] = array_replace(vmn_proxy_default(), $cfg['proxy']);
@@ -419,6 +428,8 @@ function vmn_build_net_xml(array $n): string {
   $add($net, 'name', [], $n['name']);
   if (!empty($n['uuid'])) $add($net, 'uuid', [], $n['uuid']);
   if (in_array($n['mode'], ['nat', 'route'], true)) $add($net, 'forward', ['mode' => $n['mode']]);
+  // Réseau local via Wi-Fi : routé, et seulement vers l'interface de sortie.
+  if ($n['mode'] === 'lan') $add($net, 'forward', ['mode' => 'route', 'dev' => $n['lan_dev']]);
   $add($net, 'bridge', ['name' => $n['bridge'], 'stp' => 'on', 'delay' => '0']);
   if ($n['mode'] !== 'l2') {
     if (!empty($n['domain'])) $add($net, 'domain', ['name' => $n['domain'], 'localOnly' => 'yes']);
@@ -680,7 +691,7 @@ function vmn_networks(?array $cfg = null): array {
       'dhcp' => ['enabled' => false, 'start' => '', 'end' => '', 'hosts' => []],
       'dns' => ['domain' => '', 'hosts' => []],
       'docker_range' => (string)($meta['docker_range'] ?? ''),
-      'docker_network' => '', 'leases' => [],
+      'docker_network' => '', 'leases' => [], 'lan_dev' => '',
     ];
     if ($p['ip']) {
       $n['subnet'] = $p['ip']['cidr'];
@@ -699,6 +710,10 @@ function vmn_networks(?array $cfg = null): array {
       $n['dns'] = array_replace(['domain' => '', 'hosts' => []], (array)($sv['dns'] ?? []));
       $rt = vmn_services_router($cfg, $name);
       if ($rt !== '') $n['services_by'] = 'router:' . $rt;
+    }
+    if ($p['mode'] === 'route' && ($meta['lan_dev'] ?? '') !== '') {
+      $n['mode'] = 'lan';
+      $n['lan_dev'] = (string)$meta['lan_dev'];
     }
     if ($n['subnet'] !== '' && $n['docker_range'] === '') {
       try { $n['docker_range'] = vmn_default_docker_range(vmn_cidr($n['subnet'])); } catch (VmnError $e) {}
@@ -770,10 +785,13 @@ function vmn_next_bridge(): string {
 function vmn_normalize_net_params(array $in, array $cfg, ?array $existing = null): array {
   $name = $existing ? $existing['name'] : vmn_valid_net_name((string)($in['name'] ?? ''));
   $mode = (string)($in['mode'] ?? ($existing['mode'] ?? 'isolated'));
-  if (!in_array($mode, ['isolated', 'nat', 'route', 'l2'], true)) throw new VmnError("Mode de réseau inconnu : $mode");
+  if (!in_array($mode, ['isolated', 'nat', 'route', 'l2', 'lan'], true)) throw new VmnError("Mode de réseau inconnu : $mode");
   $c = vmn_cidr((string)($in['subnet'] ?? ''));
   if ($c['prefix'] < 16 || $c['prefix'] > 29) throw new VmnError("Choisissez un sous-réseau entre /16 et /29.");
+  // Réseau local via Wi-Fi : une partie du réseau local lui-même (le chevauchement avec lui est voulu).
+  $up = $mode === 'lan' ? vmn_lan_check($c) : null;
   foreach (vmn_used_subnets($cfg, $name) as $u) {
+    if ($up && $u['c']['cidr'] === $up['c']['cidr']) continue;
     if (vmn_overlap($c, $u['c'])) throw new VmnError("Le sous-réseau {$c['cidr']} chevauche {$u['what']} ({$u['c']['cidr']}).");
   }
   $docker = trim((string)($in['docker_range'] ?? ''));
@@ -790,6 +808,11 @@ function vmn_normalize_net_params(array $in, array $cfg, ?array $existing = null
   }
   $dEnabled = vmn_bool($in['dhcp_enabled'] ?? true);
   $def = vmn_default_dhcp($c, $docker);
+  if ($mode === 'lan') {
+    // Petite plage : on distribue tout ce qui reste entre la passerelle et la plage Docker.
+    $def = ['start' => vmn_int2ip($c['net'] + 2),
+            'end' => vmn_int2ip(($docker !== '' ? vmn_cidr($docker)['net'] : $c['bcast']) - 1)];
+  }
   $dStart = trim((string)($in['dhcp_start'] ?? '')) ?: $def['start'];
   $dEnd = trim((string)($in['dhcp_end'] ?? '')) ?: $def['end'];
   if ($dEnabled) {
@@ -818,6 +841,7 @@ function vmn_normalize_net_params(array $in, array $cfg, ?array $existing = null
     'dhcp' => ['enabled' => $dEnabled, 'start' => $dStart, 'end' => $dEnd, 'hosts' => $hosts],
     'domain' => $domain, 'dns_hosts_flat' => $dnsHosts,
     'docker_range' => $docker, 'description' => mb_substr(trim((string)($in['description'] ?? ($existing['description'] ?? ''))), 0, 200),
+    'lan_dev' => $up ? $up['dev'] : '',
     'autostart' => vmn_bool($in['autostart'] ?? ($existing['autostart'] ?? true)),
   ];
 }
@@ -835,12 +859,14 @@ function vmn_apply_net(array $p, array &$cfg): void {
   $xml = vmn_build_net_xml([
     'name' => $p['name'], 'uuid' => $p['uuid'], 'bridge' => $p['bridge'], 'mode' => $p['mode'],
     'host_ip' => $p['host_ip'], 'prefix' => $p['prefix'], 'dhcp' => $p['dhcp'],
-    'domain' => $p['domain'], 'dns_hosts' => vmn_group_dns($p['dns_hosts_flat']),
+    'domain' => $p['domain'], 'dns_hosts' => vmn_group_dns($p['dns_hosts_flat']), 'lan_dev' => $p['lan_dev'],
   ]);
   vmn_net_define($xml);
   $meta = $cfg['networks'][$p['name']] ?? [];
   $meta['docker_range'] = $p['docker_range'];
   $meta['description'] = $p['description'];
+  if ($p['lan_dev'] !== '') $meta['lan_dev'] = $p['lan_dev'];
+  else unset($meta['lan_dev']);
   if ($p['mode'] === 'l2') {
     $meta['subnet'] = $p['subnet'];
     $meta['services'] = [
@@ -866,6 +892,7 @@ function vmn_create_network(array $in): array {
   vmn_must(['virsh', 'net-start', $p['name']], "Démarrage du réseau {$p['name']}");
   if ($p['autostart']) vmn_run(['virsh', 'net-autostart', $p['name']]);
   vmn_cfg_save($cfg);
+  if ($p['mode'] === 'lan') vmn_lan_proxy_sync(vmn_get_network($p['name'], $cfg), true);
   vmn_log("réseau créé: {$p['name']} ({$p['mode']}, {$p['subnet']}, {$p['bridge']})");
   return ['name' => $p['name'], 'bridge' => $p['bridge']];
 }
@@ -875,7 +902,7 @@ function vmn_update_network(array $in): array {
   $name = vmn_valid_net_name((string)($in['name'] ?? ''));
   $old = vmn_get_network($name, $cfg);
   if ($old['system']) throw new VmnError("Le réseau « $name » est géré par Unraid : modifiez seulement ses réservations et entrées DNS.");
-  if (!in_array($old['mode'], ['isolated', 'nat', 'route', 'l2'], true))
+  if (!in_array($old['mode'], ['isolated', 'nat', 'route', 'l2', 'lan'], true))
     throw new VmnError("Ce réseau a une configuration avancée que le plugin ne sait pas modifier.");
   $p = vmn_normalize_net_params($in, $cfg, $old);
   $structural = ($p['mode'] !== $old['mode'] || $p['subnet'] !== $old['subnet'] || $p['host_ip'] !== $old['host_ip']);
@@ -887,6 +914,7 @@ function vmn_update_network(array $in): array {
         ") et routeurs (" . implode(', ', $routers ?: ['—']) . ") avant de changer le mode ou le sous-réseau.");
     }
   }
+  if ($old['mode'] === 'lan') vmn_lan_proxy_sync($old, false);
   vmn_apply_net($p, $cfg);
   vmn_run(['virsh', 'net-autostart', $name, ...($p['autostart'] ? [] : ['--disable'])]);
   if ($old['active']) {
@@ -894,6 +922,7 @@ function vmn_update_network(array $in): array {
     vmn_run(['virsh', 'net-destroy', $name]);
     vmn_must(['virsh', 'net-start', $name], "Redémarrage du réseau $name");
     vmn_reattach_taps($p['bridge']);
+    if ($p['mode'] === 'lan') vmn_lan_proxy_sync(vmn_get_network($name, $cfg), true);
   }
   if (vmn_docker_ok() && vmn_docker_net_exists(VMN_DOCKER_PREFIX . $name)) {
     if ($structural) {
@@ -931,6 +960,7 @@ function vmn_delete_network(string $name): array {
   }
   unset($rt);
   if (vmn_docker_ok() && vmn_docker_net_exists(VMN_DOCKER_PREFIX . $name)) vmn_run(['docker', 'network', 'rm', VMN_DOCKER_PREFIX . $name]);
+  if ($n['mode'] === 'lan') vmn_lan_proxy_sync($n, false);
   if ($n['active']) vmn_run(['virsh', 'net-destroy', $name]);
   vmn_must(['virsh', 'net-undefine', $name], "Suppression du réseau $name");
   unset($cfg['networks'][$name], $cfg['layout']['net:' . $name]);
@@ -947,10 +977,12 @@ function vmn_set_network_state(string $name, string $op): array {
     case 'start':
       vmn_must(['virsh', 'net-start', $name], "Démarrage du réseau $name");
       vmn_reattach_taps($n['bridge']);
+      if ($n['mode'] === 'lan') vmn_lan_proxy_sync($n, true);
       break;
     case 'stop':
       if ($n['system']) throw new VmnError("Le réseau « $name » est géré par Unraid.");
       vmn_must(['virsh', 'net-destroy', $name], "Arrêt du réseau $name");
+      if ($n['mode'] === 'lan') vmn_lan_proxy_sync($n, false);
       break;
     case 'autostart_on':
       vmn_must(['virsh', 'net-autostart', $name], "Démarrage auto");
@@ -1140,6 +1172,11 @@ function vmn_resolve_target(string $target, array $cfg): array {
     if (!preg_match('/^[A-Za-z0-9_.-]{1,15}$/', $br) || !is_dir(VMN_SYS_NET . "/$br/bridge")) throw new VmnError("Pont introuvable : $br");
     return ['kind' => 'br', 'bridge' => $br, 'net' => null];
   }
+  if (str_starts_with($target, 'wifi:')) {
+    $w = vmn_wifi_direct();
+    if (!$w || $w['dev'] !== substr($target, 5)) throw new VmnError("Interface Wi-Fi introuvable : " . substr($target, 5));
+    return ['kind' => 'wifi', 'bridge' => $w['shim'], 'net' => null, 'wifi' => $w];
+  }
   throw new VmnError("Cible de connexion inconnue.");
 }
 
@@ -1169,6 +1206,8 @@ function vmn_link_vm(string $vm, string $target, string $reserveIp = '', string 
   if ($model === '' || $model === 'auto') $model = vmn_vm_default_model($vm);
   if (!in_array($model, ['virtio', 'virtio-net', 'virtio-transitional', 'e1000', 'e1000e', 'rtl8139', 'vmxnet3'], true)) $model = 'virtio';
   $t = vmn_resolve_target($target, $cfg);
+  // Wi-Fi direct : carte « ethernet » sur shim-wlan0, IP fixe obligatoire (voir wifi.php).
+  if ($t['kind'] === 'wifi') return vmn_link_vm_wifi($vm, $reserveIp, $model);
   $mac = vmn_random_mac();
   $running = vmn_domstate($vm) === 'running';
   if ($reserveIp !== '') {
@@ -1201,6 +1240,9 @@ function vmn_move_vm_iface(string $vm, string $mac, string $target, string $rese
   if (!vmn_vm_exists($vm)) throw new VmnError("VM introuvable : $vm");
   $mac = vmn_valid_mac($mac);
   $t = vmn_resolve_target($target, $cfg);
+  if ($t['kind'] === 'wifi') throw new VmnError("Pour le Wi-Fi direct, ajoutez une nouvelle carte (elle prend l'adresse MAC du Wi-Fi), puis retirez l'ancienne.");
+  $w = vmn_wifi_direct();
+  if ($w && $mac === $w['mac']) throw new VmnError("C'est la carte Wi-Fi direct : retirez-la et ajoutez une carte sur l'autre réseau.");
   if ($reserveIp !== '') {
     if (!$t['net'] || $t['net']['subnet'] === '') throw new VmnError("Ce réseau ne gère pas de réservations DHCP.");
     vmn_ip2int($reserveIp);
@@ -1256,7 +1298,8 @@ function vmn_unlink_vm(string $vm, string $mac): array {
   // Configuration enregistrée d'abord (une carte « au prochain démarrage » n'est pas encore branchée).
   foreach (array_merge(vmn_domiflist($vm), vmn_domiflist($vm, true)) as $i) if ($i['mac'] === $mac) $if = $i;
   if (!$if) throw new VmnError("Interface $mac introuvable sur la VM.");
-  $type = $if['type'] === 'network' ? 'network' : 'bridge';
+  $type = in_array($if['type'], ['network', 'ethernet', 'direct'], true) ? $if['type'] : 'bridge';
+  $isWifi = vmn_wifi_is_iface($if, vmn_wifi_direct());
   $running = vmn_domstate($vm) === 'running';
   $base = ['virsh', 'detach-interface', '--domain', $vm, '--type', $type, '--mac', $mac, '--config'];
   $live = false;
@@ -1273,6 +1316,7 @@ function vmn_unlink_vm(string $vm, string $mac): array {
       throw new VmnError("Déconnexion de la VM « $vm » : " . trim(preg_replace('/^error:\s*/mi', '', $out)));
   }
   vmn_forget_mac($mac);
+  if ($isWifi) vmn_wifi_forget($vm);
   vmn_log("VM déconnectée: $vm ($mac)" . ($running && !$live ? " au prochain démarrage : $why" : ''));
   return ['vm' => $vm, 'mac' => $mac, 'live' => $live, 'pending' => $running && !$live, 'reason' => $why];
 }
@@ -1361,6 +1405,7 @@ function vmn_link_container(string $container, string $target, string $ip = ''):
     return ['container' => $container, 'target' => $target, 'ip' => $ip];
   }
   $t = vmn_resolve_target($target, $cfg);
+  if ($t['kind'] === 'wifi') throw new VmnError("Un conteneur ne peut pas utiliser le Wi-Fi direct : Docker gère déjà le Wi-Fi (réseau ipvlan d'Unraid).");
   $n = $t['net'];
   $dn = vmn_ensure_docker_network($n);
   if ($ip === '') {
@@ -1647,6 +1692,11 @@ function vmn_collect(array $cfg): array {
 
   $vms = [];
   $toTarget = fn(string $src) => $bridgeToTarget[$src] ?? (isset($nets[$src]) ? 'net:' . $src : '');
+  $wifi = vmn_wifi_direct();
+  // Carte « ethernet » sur shim-wlan0 : Wi-Fi direct (IP fixe connue par la configuration du plugin).
+  $targetOf = function (array $if) use ($toTarget, $wifi) {
+    return vmn_wifi_is_iface($if, $wifi) ? 'wifi:' . $wifi['dev'] : $toTarget($if['source']);
+  };
   foreach (vmn_vm_names() as $vm) {
     $state = vmn_domstate($vm);
     $ifs = vmn_domiflist($vm);
@@ -1668,16 +1718,18 @@ function vmn_collect(array $cfg): array {
         if (!isset($next[$if['mac']])) $pending = 'remove';
         elseif ($next[$if['mac']]['source'] !== $src) { $pending = 'move'; $nextTarget = $toTarget($next[$if['mac']]['source']) ?: $next[$if['mac']]['source']; }
       }
-      $list[] = ['mac' => $if['mac'], 'type' => $if['type'], 'source' => $src, 'model' => $if['model'],
-                 'tap' => $if['iface'], 'target' => $toTarget($src),
-                 'ip' => $ips[$if['mac']] ?? ($leasesByMac[$if['mac']] ?? ($reservedByMac[$if['mac']] ?? '')),
+      $tg = $targetOf($if);
+      $list[] = ['mac' => $if['mac'], 'type' => $if['type'], 'source' => $tg !== '' && str_starts_with($tg, 'wifi:') ? $wifi['shim'] : $src, 'model' => $if['model'],
+                 'tap' => $if['iface'], 'target' => $tg,
+                 'ip' => str_starts_with($tg, 'wifi:') ? ($cfg['wifi_vms'][$vm]['ip'] ?? '') : ($ips[$if['mac']] ?? ($leasesByMac[$if['mac']] ?? ($reservedByMac[$if['mac']] ?? ''))),
                  'reserved' => $reservedByMac[$if['mac']] ?? '', 'pending' => $pending, 'next_target' => $nextTarget];
     }
     foreach ($next as $mac => $if) {
       if (isset($seen[$mac])) continue;
-      $list[] = ['mac' => $mac, 'type' => $if['type'], 'source' => $if['source'], 'model' => $if['model'], 'tap' => '-',
-                 'target' => $toTarget($if['source']), 'ip' => $reservedByMac[$mac] ?? '', 'reserved' => $reservedByMac[$mac] ?? '',
-                 'pending' => 'add', 'next_target' => ''];
+      $tg = $targetOf($if);
+      $list[] = ['mac' => $mac, 'type' => $if['type'], 'source' => str_starts_with($tg, 'wifi:') ? $wifi['shim'] : $if['source'], 'model' => $if['model'], 'tap' => '-',
+                 'target' => $tg, 'ip' => str_starts_with($tg, 'wifi:') ? ($cfg['wifi_vms'][$vm]['ip'] ?? '') : ($reservedByMac[$mac] ?? ''),
+                 'reserved' => $reservedByMac[$mac] ?? '', 'pending' => 'add', 'next_target' => ''];
     }
     $vms[$vm] = ['id' => 'vm:' . $vm, 'name' => $vm, 'state' => $state, 'ifaces' => $list];
   }
@@ -1691,7 +1743,7 @@ function vmn_uplink(): array {
   $addrs = vmn_host_addrs();
   $a = $route['dev'] !== '' ? ($addrs[$route['dev']][0] ?? null) : null;
   return ['id' => 'uplink', 'dev' => $route['dev'], 'gw' => $route['gw'], 'ip' => $a ? $a['ip'] . '/' . $a['prefix'] : '',
-          'wifi' => $route['dev'] !== '' && is_dir(VMN_SYS_NET . '/' . $route['dev'] . '/wireless')];
+          'wifi' => $route['dev'] !== '' && (is_dir(VMN_SYS_NET . '/' . $route['dev'] . '/wireless') || is_dir(VMN_SYS_NET . '/' . $route['dev'] . '/phy80211'))];
 }
 
 function vmn_state(): array {
@@ -1729,6 +1781,10 @@ function vmn_state(): array {
                   'state' => $c['state'] ?? 'absent', 'links' => $links];
   }
   $uplink = vmn_uplink();
+  $uplink['lan_suggest'] = $col['libvirt'] ? vmn_lan_suggest($col['nets']) : '';
+  $w = vmn_wifi_direct();
+  $uplink['wifi_direct'] = $w ? ['dev' => $w['dev'], 'shim' => $w['shim'], 'available' => $w['available'], 'reason' => $w['reason'],
+                                 'vms' => (object)$cfg['wifi_vms'], 'suggest' => $w['net'] ? vmn_wifi_suggest_ip($w, $cfg) : ''] : null;
   return [
     'services' => ['libvirt' => $col['libvirt'], 'docker' => $col['docker']],
     'uplink' => $uplink,
@@ -1756,6 +1812,7 @@ function vmn_reapply(): array {
         $report[] = "réseau {$n['name']} : " . ($rc === 0 ? 'démarré' : 'échec du démarrage');
       }
     }
+    $report = array_merge($report, vmn_lan_ensure_all($cfg));
   }
   if (!vmn_docker_ok()) return $report;
   $nets = vmn_networks($cfg);
@@ -1813,6 +1870,8 @@ function vmn_reapply(): array {
 
 require_once __DIR__ . '/proxy.php';
 require_once __DIR__ . '/ports.php';
+require_once __DIR__ . '/lan.php';
+require_once __DIR__ . '/wifi.php';
 ]]></INLINE>
 </FILE>
 <FILE Name="&plugdir;/include/api.php">
@@ -1871,6 +1930,7 @@ try {
     case 'link_vm':          $res = vmn_link_vm((string)($data['vm'] ?? ''), $s('target'), $s('reserve_ip'), $s('model', 'auto')); break;
     case 'move_vm_iface':    $res = vmn_move_vm_iface((string)($data['vm'] ?? ''), $s('mac'), $s('target'), $s('reserve_ip')); break;
     case 'unlink_vm':        $res = vmn_unlink_vm((string)($data['vm'] ?? ''), $s('mac')); break;
+    case 'wifi_set_ip':      $res = vmn_wifi_set_ip((string)($data['vm'] ?? ''), $s('ip')); break;
     case 'link_container':   $res = vmn_link_container($s('container'), $s('target'), $s('ip')); break;
     case 'unlink_container': $res = vmn_unlink_container($s('container'), $s('target')); break;
     case 'create_router':    $res = vmn_create_router($data); break;
@@ -2718,6 +2778,304 @@ function vmn_ports_with_unpublished(string $ct, array $ports, array $cfg): array
 }
 ]]></INLINE>
 </FILE>
+<FILE Name="&plugdir;/include/lan.php">
+<INLINE><![CDATA[<?php
+/*
+ * vmnetworks - réseau « local via Wi-Fi » (mode lan).
+ *
+ * Un pont Wi-Fi est impossible : la borne n'accepte qu'une adresse MAC par appareil, donc une VM
+ * reliée à br0 ne peut pas sortir par le Wi-Fi. Ce mode donne quand même aux VM une adresse de
+ * votre réseau local : on réserve une petite plage de ce réseau (ex. 192.168.3.192/27), Unraid la
+ * route vers un pont virtuel (réseau libvirt « route » limité à l'interface Wi-Fi) et répond aux
+ * requêtes ARP du réseau local pour ces adresses (entrées « proxy » sur l'interface Wi-Fi).
+ * Les VM reçoivent leur IP du DHCP de ce réseau (pas de la box) et sont joignables depuis le LAN.
+ * Limite : la diffusion (broadcast, mDNS, découverte automatique) ne traverse pas.
+ */
+
+/** Réseau de la sortie Internet d'Unraid : interface, adresse, sous-réseau, passerelle. */
+function vmn_uplink_net(): ?array {
+  $up = vmn_uplink();
+  if ($up['dev'] === '' || $up['ip'] === '') return null;
+  try { $c = vmn_cidr($up['ip']); } catch (VmnError $e) { return null; }
+  return ['dev' => $up['dev'], 'ip' => explode('/', $up['ip'])[0], 'prefix' => $c['prefix'], 'c' => $c, 'gw' => $up['gw'], 'wifi' => $up['wifi']];
+}
+
+/** Plage proposée pour un réseau local via Wi-Fi : un bloc libre en haut du réseau local. */
+function vmn_lan_suggest(?array $nets = null): string {
+  $nets = $nets ?? vmn_networks();
+  $up = vmn_uplink_net();
+  if (!$up || $up['prefix'] > 28) return '';
+  $size = $up['prefix'] <= 24 ? 27 : 29;
+  $block = 1 << (32 - $size);
+  $used = [];
+  foreach ($nets as $n) if ($n['subnet'] !== '') { try { $used[] = vmn_cidr($n['subnet']); } catch (VmnError $e) {} }
+  $avoid = array_filter([vmn_ip2int($up['ip']), $up['gw'] !== '' ? vmn_ip2int($up['gw']) : null], fn($x) => $x !== null);
+  for ($net = $up['c']['bcast'] + 1 - $block; $net >= $up['c']['net'] + $block; $net -= $block) {
+    $c = vmn_cidr(vmn_int2ip($net) . '/' . $size);
+    foreach ($avoid as $a) if ($a >= $c['net'] && $a <= $c['bcast']) continue 2;
+    foreach ($used as $u) if (vmn_overlap($c, $u)) continue 2;
+    return $c['cidr'];
+  }
+  return '';
+}
+
+/** Vérifie qu'une plage convient au mode « réseau local via Wi-Fi ». */
+function vmn_lan_check(array $c): array {
+  $up = vmn_uplink_net();
+  if (!$up) throw new VmnError("Unraid n'a pas d'adresse sur le réseau local : impossible de créer un réseau local via Wi-Fi.");
+  if ($c['net'] < $up['c']['net'] || $c['bcast'] > $up['c']['bcast'] || $c['prefix'] <= $up['prefix'])
+    throw new VmnError("La plage doit être une partie du réseau local {$up['c']['cidr']} (ex. " . (vmn_lan_suggest() ?: 'un /27') . ").");
+  foreach (['ip' => "l'adresse d'Unraid", 'gw' => 'la box (passerelle)'] as $k => $what) {
+    if ($up[$k] !== '' && vmn_in_cidr($up[$k], $c)) throw new VmnError("La plage {$c['cidr']} contient $what ({$up[$k]}) : choisissez-en une autre.");
+  }
+  if ($c['prefix'] > 29) throw new VmnError("Plage trop petite : /29 au minimum.");
+  foreach (vmn_cfg_load()['wifi_vms'] as $vm => $x) {
+    if (vmn_in_cidr($x['ip'], $c)) throw new VmnError("La plage {$c['cidr']} contient {$x['ip']}, l'IP de « $vm » en Wi-Fi direct.");
+  }
+  return $up;
+}
+
+/** Adresses de la plage pour lesquelles Unraid répond sur le réseau local. */
+function vmn_lan_addresses(array $n): array {
+  $c = vmn_cidr($n['subnet']);
+  $r = [];
+  for ($i = $c['net'] + 1; $i < $c['bcast']; $i++) $r[] = vmn_int2ip($i);
+  return $r;
+}
+
+/** Entrées proxy ARP présentes sur une interface. */
+function vmn_lan_proxy_list(string $dev): array {
+  $out = vmn_run(['ip', '-4', 'neigh', 'show', 'proxy', 'dev', $dev], $rc);
+  $r = [];
+  if ($rc !== 0) return $r;
+  foreach (explode("\n", $out) as $l) if (preg_match('/^(\d+\.\d+\.\d+\.\d+)\b/', trim($l), $m)) $r[$m[1]] = true;
+  return $r;
+}
+
+/** Ajoute (ou retire) les entrées proxy ARP du réseau sur l'interface de sortie. Renvoie le nombre de changements. */
+function vmn_lan_proxy_sync(array $n, bool $on): int {
+  $dev = (string)($n['lan_dev'] ?? '');
+  if ($dev === '' || $n['subnet'] === '') return 0;
+  $have = vmn_lan_proxy_list($dev);
+  $lines = [];
+  foreach (vmn_lan_addresses($n) as $ip) {
+    if ($on && !isset($have[$ip])) $lines[] = "neigh replace proxy $ip dev $dev";
+    if (!$on && isset($have[$ip])) $lines[] = "neigh del proxy $ip dev $dev";
+  }
+  if (!$lines) return 0;
+  $f = vmn_tmpfile(implode("\n", $lines) . "\n");
+  try {
+    $out = vmn_run(['ip', '-force', '-batch', $f], $rc);
+    if ($rc !== 0 && $on) throw new VmnError("Réponses ARP sur $dev impossibles : " . trim($out));
+  } finally {
+    @unlink($f);
+  }
+  if ($on) {
+    // Sans transfert IP ni réponse ARP par proxy, rien ne passe (libvirt active le transfert, on vérifie).
+    @file_put_contents((getenv('VMNET_PROC_SYS') ?: '/proc/sys') . '/net/ipv4/ip_forward', "1\n");
+  }
+  return count($lines);
+}
+
+/** Remet les entrées proxy ARP de tous les réseaux locaux via Wi-Fi actifs (Wi-Fi reconnecté, redémarrage…). */
+function vmn_lan_ensure_all(?array $cfg = null): array {
+  // VM en Wi-Fi direct : leur IP doit être déclarée sur shim-wlan0 (perdue si le Wi-Fi redémarre).
+  $report = vmn_wifi_ensure();
+  if (!vmn_libvirt_ok()) return $report;
+  foreach (vmn_networks($cfg) as $n) {
+    if ($n['mode'] !== 'lan' || !$n['active']) continue;
+    if (!is_dir(VMN_SYS_NET . '/' . $n['lan_dev'])) { $report[] = "réseau {$n['name']} : interface {$n['lan_dev']} absente"; continue; }
+    try {
+      $k = vmn_lan_proxy_sync($n, true);
+      if ($k) $report[] = "réseau {$n['name']} : $k adresses annoncées sur {$n['lan_dev']}";
+    } catch (VmnError $e) { $report[] = "réseau {$n['name']} : " . $e->getMessage(); }
+  }
+  return $report;
+}
+]]></INLINE>
+</FILE>
+<FILE Name="&plugdir;/include/wifi.php">
+<INLINE><![CDATA[<?php
+/*
+ * vmnetworks - « Wi-Fi direct » : une VM branchée directement sur wlan0, comme le propose Unraid 7.1+.
+ *
+ * Unraid crée « shim-wlan0 », une interface ipvtap sur wlan0 (même adresse MAC que le Wi-Fi). La carte
+ * de la VM est de type « ethernet » sur shim-wlan0, avec l'adresse MAC du Wi-Fi. Règles d'Unraid :
+ * IP fixe dans la VM (pas de DHCP : la box donnerait l'IP d'Unraid), une seule VM allumée à la fois,
+ * et l'IP de la VM déclarée sur shim-wlan0 (« ip addr add IP dev shim-wlan0 ») : le plugin s'en charge
+ * et la remet après un redémarrage ou une reconnexion du Wi-Fi.
+ */
+
+/** Wi-Fi direct possible ? Renvoie l'interface Wi-Fi, son shim, son adresse MAC et le réseau local. */
+function vmn_wifi_direct(): ?array {
+  $up = vmn_uplink_net();
+  foreach (glob(VMN_SYS_NET . '/*/wireless', GLOB_ONLYDIR) ?: [] as $p) {
+    $dev = basename(dirname($p));
+    $shim = "shim-$dev";
+    $mac = strtolower(trim((string)@file_get_contents(VMN_SYS_NET . "/$dev/address")));
+    $ok = is_dir(VMN_SYS_NET . "/$shim") && preg_match('/^([0-9a-f]{2}:){5}[0-9a-f]{2}$/', $mac);
+    $info = ['dev' => $dev, 'shim' => $shim, 'mac' => $mac, 'available' => (bool)$ok,
+             'reason' => $ok ? '' : "interface $shim absente (Wi-Fi d'Unraid 7.1+ non activé ?)", 'net' => null];
+    if ($up && $up['dev'] === $dev) $info['net'] = $up;
+    elseif ($ok) { $info['available'] = false; $info['reason'] = "$dev n'est pas la sortie réseau d'Unraid"; }
+    return $info;
+  }
+  return null;
+}
+
+/** IP proposée pour une VM en Wi-Fi direct : une adresse libre vers le milieu du réseau local. */
+function vmn_wifi_suggest_ip(array $w, array $cfg): string {
+  $c = $w['net']['c'];
+  $taken = array_merge([$w['net']['ip'], $w['net']['gw']], array_column($cfg['wifi_vms'], 'ip'));
+  for ($i = $c['net'] + 50; $i < $c['bcast']; $i++) {
+    $ip = vmn_int2ip($i);
+    if (!in_array($ip, $taken, true)) return $ip;
+  }
+  return '';
+}
+
+/** Cette carte est-elle la carte Wi-Fi direct ? */
+function vmn_wifi_is_iface(array $if, ?array $w): bool {
+  if (!$w || $if['type'] !== 'ethernet') return false;
+  return $if['iface'] === $w['shim'] || $if['mac'] === $w['mac'];
+}
+
+/** Adresses déclarées sur shim-wlan0. */
+function vmn_wifi_shim_addrs(string $shim): array {
+  $out = vmn_run(['ip', '-o', '-4', 'addr', 'show', 'dev', $shim], $rc);
+  $r = [];
+  if ($rc === 0) foreach (explode("\n", $out) as $l) if (preg_match('/\binet (\d+\.\d+\.\d+\.\d+)\//', $l, $m)) $r[$m[1]] = true;
+  return $r;
+}
+
+/** VM allumées (autres que $except) qui utilisent déjà le Wi-Fi direct. */
+function vmn_wifi_running_users(array $w, string $except = ''): array {
+  $r = [];
+  foreach (vmn_vm_names() as $vm) {
+    if ($vm === $except || vmn_domstate($vm) !== 'running') continue;
+    foreach (vmn_domiflist($vm) as $i) if (vmn_wifi_is_iface($i, $w)) { $r[] = $vm; break; }
+  }
+  return $r;
+}
+
+/** Vérifie l'IP fixe d'une VM en Wi-Fi direct. */
+function vmn_wifi_check_ip(string $ip, array $w, array $cfg, string $vm): void {
+  $net = $w['net'];
+  if (!$net) throw new VmnError("Unraid n'a pas d'adresse sur le Wi-Fi.");
+  if (!filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4)) throw new VmnError("Indiquez l'IP fixe que la VM aura sur votre réseau local (ex. " . vmn_int2ip($net['c']['net'] + 50) . ").");
+  if (!vmn_host_in_cidr($ip, $net['c'])) throw new VmnError("L'IP $ip n'est pas dans votre réseau local {$net['c']['cidr']}.");
+  if ($ip === $net['ip']) throw new VmnError("$ip est l'adresse d'Unraid.");
+  if ($ip === $net['gw']) throw new VmnError("$ip est l'adresse de la box.");
+  foreach ($cfg['wifi_vms'] as $other => $x) if ($other !== $vm && $x['ip'] === $ip) throw new VmnError("$ip est déjà donnée à la VM « $other ».");
+  foreach (vmn_networks($cfg) as $n) {
+    if ($n['mode'] === 'lan' && $n['subnet'] !== '' && vmn_in_cidr($ip, vmn_cidr($n['subnet'])))
+      throw new VmnError("$ip fait partie du réseau local via Wi-Fi « {$n['name']} » : choisissez une IP en dehors de {$n['subnet']}.");
+  }
+}
+
+/** Ajoute la carte Wi-Fi direct à une VM. */
+function vmn_link_vm_wifi(string $vm, string $ip, string $model): array {
+  $cfg = vmn_cfg_load();
+  $w = vmn_wifi_direct();
+  if (!$w || !$w['available']) throw new VmnError("Wi-Fi direct indisponible : " . ($w['reason'] ?? "pas d'interface Wi-Fi"));
+  foreach (array_merge(vmn_domiflist($vm), vmn_domiflist($vm, true)) as $i) {
+    if (vmn_wifi_is_iface($i, $w)) throw new VmnError("« $vm » a déjà une carte en Wi-Fi direct (une seule possible).");
+  }
+  vmn_wifi_check_ip($ip, $w, $cfg, $vm);
+  $model = htmlspecialchars($model, ENT_QUOTES | ENT_XML1);
+  $xml = "<interface type='ethernet'>\n  <mac address='{$w['mac']}'/>\n  <target dev='{$w['shim']}' managed='no'/>\n  <model type='$model'/>\n</interface>\n";
+  $file = vmn_tmpfile($xml);
+  $running = vmn_domstate($vm) === 'running';
+  $others = vmn_wifi_running_users($w, $vm);
+  $live = false;
+  $why = '';
+  try {
+    if ($running && $others) {
+      $why = 'le Wi-Fi direct est déjà utilisé par « ' . implode('», «', $others) . ' », allumée (une seule VM à la fois)';
+    } elseif ($running) {
+      $out = vmn_run(['virsh', 'attach-device', $vm, $file, '--config', '--live'], $rc);
+      if ($rc === 0) $live = true;
+      else $why = vmn_hotplug_reason($out);
+    }
+    if (!$live) vmn_must(['virsh', 'attach-device', $vm, $file, '--config'], "Ajout de la carte Wi-Fi direct à « $vm »");
+  } finally {
+    @unlink($file);
+  }
+  $cfg = vmn_cfg_load();
+  $cfg['wifi_vms'][$vm] = ['ip' => $ip, 'dev' => $w['dev']];
+  vmn_cfg_save($cfg);
+  vmn_wifi_ensure($cfg);
+  $net = $w['net'];
+  vmn_log("VM $vm : Wi-Fi direct, IP $ip" . ($running && !$live ? " (au prochain démarrage : $why)" : ''));
+  return ['vm' => $vm, 'mac' => $w['mac'], 'bridge' => $w['shim'], 'model' => $model, 'live' => $live,
+          'pending' => $running && !$live, 'reason' => $why, 'wifi' => true,
+          'others' => array_values(array_filter(array_keys($cfg['wifi_vms']), fn($x) => $x !== $vm)),
+          'static' => ['ip' => $ip, 'prefix' => $net['prefix'], 'mask' => vmn_netmask($net['prefix']), 'gw' => $net['gw'], 'dns' => $net['gw']]];
+}
+
+/** VM qui ont une carte Wi-Fi direct dans leur configuration. */
+function vmn_wifi_has_iface(string $vm, array $w): bool {
+  foreach (array_merge(vmn_domiflist($vm, true), vmn_domiflist($vm)) as $i) if (vmn_wifi_is_iface($i, $w)) return true;
+  return false;
+}
+
+/** Indique l'IP fixe d'une VM déjà branchée en Wi-Fi direct (par exemple depuis le formulaire d'Unraid). */
+function vmn_wifi_set_ip(string $vm, string $ip): array {
+  $cfg = vmn_cfg_load();
+  $w = vmn_wifi_direct();
+  if (!$w || !$w['available']) throw new VmnError("Wi-Fi direct indisponible : " . ($w['reason'] ?? "pas d'interface Wi-Fi"));
+  if (!vmn_vm_exists($vm)) throw new VmnError("VM introuvable : $vm");
+  if (!vmn_wifi_has_iface($vm, $w)) throw new VmnError("« $vm » n'a pas de carte en Wi-Fi direct.");
+  vmn_wifi_check_ip($ip, $w, $cfg, $vm);
+  $old = $cfg['wifi_vms'][$vm]['ip'] ?? '';
+  if ($old !== '' && $old !== $ip && isset(vmn_wifi_shim_addrs($w['shim'])[$old])) vmn_run(['ip', 'addr', 'del', $old . '/32', 'dev', $w['shim']]);
+  $cfg['wifi_vms'][$vm] = ['ip' => $ip, 'dev' => $w['dev']];
+  vmn_cfg_save($cfg);
+  vmn_wifi_ensure($cfg);
+  vmn_log("VM $vm : Wi-Fi direct, IP $ip");
+  $net = $w['net'];
+  return ['vm' => $vm, 'wifi' => true,
+          'static' => ['ip' => $ip, 'prefix' => $net['prefix'], 'mask' => vmn_netmask($net['prefix']), 'gw' => $net['gw'], 'dns' => $net['gw']]];
+}
+
+/** Déclare les IP des VM en Wi-Fi direct sur shim-wlan0 ; oublie les VM qui n'ont plus de carte Wi-Fi direct. */
+function vmn_wifi_ensure(?array $cfg = null): array {
+  $cfg = $cfg ?? vmn_cfg_load();
+  $w = vmn_wifi_direct();
+  $report = [];
+  if (!$w || !$w['available']) return $report;
+  $have = vmn_wifi_shim_addrs($w['shim']);
+  if (vmn_libvirt_ok()) {
+    // Carte retirée hors du plugin (formulaire d'Unraid, VM supprimée) : on oublie son IP.
+    $gone = array_filter(array_keys($cfg['wifi_vms']), fn($vm) => !vmn_vm_exists((string)$vm) || !vmn_wifi_has_iface((string)$vm, $w));
+    foreach ($gone as $vm) {
+      $ip = $cfg['wifi_vms'][$vm]['ip'];
+      unset($cfg['wifi_vms'][$vm]);
+      if (isset($have[$ip])) { vmn_run(['ip', 'addr', 'del', $ip . '/32', 'dev', $w['shim']]); unset($have[$ip]); }
+      $report[] = "Wi-Fi direct : « $vm » n'a plus de carte Wi-Fi direct, IP $ip libérée";
+    }
+    if ($gone) vmn_cfg_save($cfg);
+  }
+  foreach ($cfg['wifi_vms'] as $vm => $x) {
+    if (isset($have[$x['ip']])) continue;
+    vmn_run(['ip', 'addr', 'add', $x['ip'] . '/32', 'dev', $w['shim']], $rc);
+    $report[] = "Wi-Fi direct : $vm ({$x['ip']}) " . ($rc === 0 ? 'déclarée sur ' . $w['shim'] : 'impossible à déclarer');
+  }
+  return $report;
+}
+
+/** La VM n'utilise plus le Wi-Fi direct : on retire son IP de shim-wlan0. */
+function vmn_wifi_forget(string $vm): void {
+  $cfg = vmn_cfg_load();
+  $x = $cfg['wifi_vms'][$vm] ?? null;
+  if (!$x) return;
+  unset($cfg['wifi_vms'][$vm]);
+  vmn_cfg_save($cfg);
+  $w = vmn_wifi_direct();
+  if ($w && isset(vmn_wifi_shim_addrs($w['shim'])[$x['ip']])) vmn_run(['ip', 'addr', 'del', $x['ip'] . '/32', 'dev', $w['shim']]);
+}
+]]></INLINE>
+</FILE>
 <FILE Name="&plugdir;/scripts/apply.php">
 <INLINE><![CDATA[<?php
 /*
@@ -2745,8 +3103,8 @@ try {
 <FILE Name="&plugdir;/scripts/refresh.php">
 <INLINE><![CDATA[<?php
 /*
- * vmnetworks - tâche planifiée (toutes les 2 minutes) : si l'adresse d'une cible de frontend
- * a changé (conteneur redémarré, nouveau bail DHCP d'une VM…), la configuration du proxy suit.
+ * vmnetworks - tâche planifiée (toutes les 2 minutes) : remet les réponses ARP des réseaux locaux via Wi-Fi
+ * et, si l'adresse d'une cible de frontend a changé (conteneur redémarré, nouveau bail DHCP…), la configuration du proxy suit.
  */
 require_once dirname(__DIR__) . '/include/lib.php';
 
@@ -2754,6 +3112,8 @@ if (!is_dir(VMN_RUN_DIR)) @mkdir(VMN_RUN_DIR, 0755, true);
 $fh = fopen(VMN_RUN_DIR . '/lock', 'c');
 if (!$fh || !flock($fh, LOCK_EX | LOCK_NB)) exit(0); // une action est en cours : on repassera
 try {
+  // Réseaux locaux via Wi-Fi : une reconnexion du Wi-Fi efface les réponses ARP par proxy.
+  foreach (vmn_lan_ensure_all() as $line) vmn_log($line);
   foreach (vmn_proxy_refresh() as $line) vmn_log("proxy : $line");
 } catch (Throwable $e) {
   vmn_log('rafraîchissement du proxy : ' . $e->getMessage());
@@ -2839,6 +3199,7 @@ exit 0
   --vn-isolated: #7a7f87;
   --vn-route: #23a45a;
   --vn-l2: #8a5cd6;
+  --vn-lan: #0f9d8a;
   --vn-br: #d9822b;
   --vn-ct: #12a3a3;
   --vn-rt: #e0592a;
@@ -2889,6 +3250,7 @@ exit 0
 .vmnet-mode-nat { background: var(--vn-nat); }
 .vmnet-mode-route { background: var(--vn-route); }
 .vmnet-mode-l2 { background: var(--vn-l2); }
+.vmnet-mode-lan { background: var(--vn-lan); }
 .vmnet-mode-bridge, .vmnet-mode-other { background: var(--vn-br); }
 
 /* Tableaux */
@@ -2936,6 +3298,7 @@ exit 0
 .vn-mode-isolated .vn-box { stroke: var(--vn-isolated); } .vn-mode-isolated .vn-icon { stroke: var(--vn-isolated); }
 .vn-mode-route .vn-box { stroke: var(--vn-route); } .vn-mode-route .vn-bar { fill: var(--vn-route); } .vn-mode-route .vn-icon { stroke: var(--vn-route); }
 .vn-mode-l2 .vn-box { stroke: var(--vn-l2); } .vn-mode-l2 .vn-bar { fill: var(--vn-l2); } .vn-mode-l2 .vn-icon { stroke: var(--vn-l2); }
+.vn-mode-lan .vn-box { stroke: var(--vn-lan); } .vn-mode-lan .vn-bar { fill: var(--vn-lan); } .vn-mode-lan .vn-icon { stroke: var(--vn-lan); }
 .vn-mode-bridge .vn-box, .vn-mode-other .vn-box { stroke: var(--vn-br); }
 .vn-br .vn-box { stroke: var(--vn-br); stroke-dasharray: 5 3; stroke-width: 1.6; } .vn-br .vn-icon { stroke: var(--vn-br); }
 .vn-uplink .vn-box { stroke: var(--vn-muted); stroke-width: 1.6; }
@@ -2981,7 +3344,7 @@ exit 0
 .vmnet-legend { display: grid; grid-template-columns: 1fr 1fr; gap: 4px 10px; font-size: 12px; }
 .vmnet-chip { display: inline-block; width: 12px; height: 12px; border-radius: 3px; margin-right: 6px; vertical-align: -1px; border: 2px solid; }
 .vn-chip-nat { border-color: var(--vn-nat); } .vn-chip-isolated { border-color: var(--vn-isolated); }
-.vn-chip-route { border-color: var(--vn-route); } .vn-chip-l2 { border-color: var(--vn-l2); }
+.vn-chip-route { border-color: var(--vn-route); } .vn-chip-l2 { border-color: var(--vn-l2); } .vn-chip-lan { border-color: var(--vn-lan); }
 .vn-chip-br { border-color: var(--vn-br); border-style: dashed; }
 .vmnet-line-sample { display: inline-block; width: 22px; margin-right: 6px; vertical-align: 3px; border-top: 2px dashed var(--vn-ct); }
 .vmnet-line-sample.vn-ls-rt { border-top: 3px solid var(--vn-rt); }
@@ -3042,6 +3405,10 @@ exit 0
 .vmnet-toast-error { border-left-color: #d63b3b; }
 .vmnet-toast-warn { border-left-color: #e39b1b; }
 .vmnet-toast.vmnet-hide { opacity: 0; transform: translateY(8px); }
+
+.vmnet-info-box { font-size: 12px; line-height: 1.5; padding: 8px 12px; border-radius: 6px; background: rgba(15, 157, 138, 0.08); border: 1px solid rgba(15, 157, 138, 0.35); }
+.vmnet-info-box p { margin: 4px 0; }
+.vmnet .vmnet-lan-btn, .vmnet-overlay .vmnet-lan-btn { border-color: var(--vn-lan); color: var(--vn-lan); }
 ]]></INLINE>
 </FILE>
 <FILE Name="&plugdir;/assets/vmnet.js">
@@ -3079,14 +3446,15 @@ exit 0
 
   VMNet.modeLabel = function (mode) {
     return ({
-      isolated: 'Isolé', nat: 'NAT (Internet)', route: 'Routé', l2: 'Niveau 2', bridge: 'Pont', other: 'Avancé'
+      isolated: 'Isolé', nat: 'NAT (Internet)', route: 'Routé', l2: 'Niveau 2', lan: 'Réseau local (Wi-Fi)', bridge: 'Pont', other: 'Avancé'
     })[mode] || mode;
   };
   VMNet.modeHelp = {
     isolated: 'Les VM se voient entre elles et voient Unraid. Pas d’accès Internet.',
     nat: 'Les VM accèdent à Internet via Unraid. Le reste du réseau local ne les voit pas.',
     route: 'Les VM sont joignables depuis le réseau local (ajoutez une route statique vers ce sous-réseau sur votre box).',
-    l2: 'Simple « câble virtuel » sans aucun service. À utiliser avec un routeur virtuel qui fournit DHCP/DNS.'
+    l2: 'Simple « câble virtuel » sans aucun service. À utiliser avec un routeur virtuel qui fournit DHCP/DNS.',
+    lan: 'Les VM ont leur propre IP sur votre réseau local (comme br0), alors qu’Unraid est en Wi-Fi.'
   };
 
   /* ---------------- IPv4 côté interface ---------------- */
@@ -3180,6 +3548,7 @@ exit 0
     const st = VMNet.state || {};
     if (id === 'uplink') return { kind: 'uplink', obj: st.uplink };
     if (id === 'px') return { kind: 'px', obj: st.proxy };
+    if (id.startsWith('wifi:')) { const w = (st.uplink || {}).wifi_direct; return w && 'wifi:' + w.dev === id ? { kind: 'wifi', obj: w } : null; }
     const [kind] = id.split(':');
     const lists = { net: st.networks, br: st.bridges, vm: st.vms, ct: st.containers, rt: st.routers };
     const obj = (lists[kind] || []).find(o => o.id === id);
@@ -3188,7 +3557,8 @@ exit 0
 
   VMNet.targetLabel = function (target) {
     const f = VMNet.find(target);
-    if (!f) return target.replace(/^(net|br):/, '');
+    if (!f) return target.startsWith('wifi:') ? target.slice(5) + ' (Wi-Fi direct)' : target.replace(/^(net|br):/, '');
+    if (f.kind === 'wifi') return f.obj.dev + ' (Wi-Fi direct)';
     if (f.kind === 'net') return f.obj.name;
     if (f.kind === 'br') return f.obj.vlan !== null ? `${f.obj.name} (VLAN ${f.obj.vlan})` : f.obj.name;
     return target;
@@ -3369,22 +3739,28 @@ exit 0
 
   /* ---------------- Fenêtres métier ---------------- */
 
-  VMNet.dlg.network = async function (existing) {
+  VMNet.dlg.network = async function (existing, preset) {
     const st = VMNet.state || {};
     const e = existing || null;
+    const pre = preset || {};
+    const up = st.uplink || {};
     const ipv = (s) => s === '' || ip2n(s) !== null;
+    const mode0 = e ? e.mode : (pre.mode || 'isolated');
+    let lastMode = mode0;
+    const lanBox = h('div', { class: 'vmnet-info-box' });
     const v = await VMNet.form({
       title: e ? `Modifier le réseau « ${e.name} »` : 'Nouveau réseau virtuel',
       wide: true,
       intro: e && (e.active ? 'Le réseau sera redémarré pour appliquer les changements ; les VM allumées sont rebranchées automatiquement.' : null),
       fields: [
-        { name: 'name', label: 'Nom', value: e ? e.name : '', placeholder: 'lab', disabled: !!e, help: 'Lettres, chiffres, « - » et « _ ».' },
+        { name: 'name', label: 'Nom', value: e ? e.name : (pre.name || ''), placeholder: 'lab', disabled: !!e, help: 'Lettres, chiffres, « - » et « _ ».' },
         {
-          name: 'mode', label: 'Type', type: 'select', value: e ? e.mode : 'isolated',
-          options: ['isolated', 'nat', 'route', 'l2'].map(m => ({ value: m, label: VMNet.modeLabel(m) + ' — ' + VMNet.modeHelp[m] }))
+          name: 'mode', label: 'Type', type: 'select', value: mode0,
+          options: ['isolated', 'nat', 'route', 'l2', 'lan'].map(m => ({ value: m, label: VMNet.modeLabel(m) + ' — ' + VMNet.modeHelp[m], disabled: m === 'lan' && !up.lan_suggest && !(e && e.mode === 'lan') }))
         },
-        { name: 'subnet', label: 'Sous-réseau', value: e ? e.subnet : VMNet.suggestSubnet(st), placeholder: '10.10.10.0/24' },
-        { name: 'host_ip', label: 'Passerelle (Unraid)', value: e ? e.host_ip : '', placeholder: 'automatique (.1)', show: v => v.mode !== 'l2', help: 'Adresse d’Unraid dans ce réseau : passerelle, DHCP et DNS.' },
+        { name: 'laninfo', type: 'info', value: lanBox, show: v => v.mode === 'lan' },
+        { name: 'subnet', label: 'Sous-réseau', value: e ? e.subnet : (mode0 === 'lan' ? up.lan_suggest : VMNet.suggestSubnet(st)), placeholder: '10.10.10.0/24' },
+        { name: 'host_ip', label: 'Passerelle (Unraid)', value: e ? e.host_ip : '', placeholder: 'automatique (1re adresse du sous-réseau)', show: v => v.mode !== 'l2', help: 'Adresse d’Unraid dans ce réseau : passerelle, DHCP et DNS.' },
         { name: 'dhcp_enabled', label: 'Serveur DHCP (distribue les adresses automatiquement)', type: 'checkbox', value: e ? e.dhcp.enabled : true },
         { name: 'dhcp_start', label: 'Début de plage DHCP', value: e ? e.dhcp.start : '', placeholder: 'automatique', show: v => v.dhcp_enabled },
         { name: 'dhcp_end', label: 'Fin de plage DHCP', value: e ? e.dhcp.end : '', placeholder: 'automatique', show: v => v.dhcp_enabled },
@@ -3394,6 +3770,21 @@ exit 0
         { name: 'autostart', label: 'Démarrer automatiquement avec Unraid', type: 'checkbox', value: e ? e.autostart : true },
         { name: 'l2info', type: 'info', value: 'En mode « Niveau 2 », reliez ensuite un routeur virtuel à ce réseau : c’est lui qui fournira DHCP et DNS.', show: v => v.mode === 'l2' }
       ],
+      change: (v, ui) => {
+        // Changement de type : on propose un sous-réseau adapté (une partie du réseau local pour « lan »).
+        if (!e && v.mode !== lastMode) {
+          if (v.mode === 'lan' && up.lan_suggest) ui.set('subnet', up.lan_suggest);
+          else if (lastMode === 'lan') ui.set('subnet', VMNet.suggestSubnet(st));
+          lastMode = v.mode;
+        }
+        const c = cidr(v.subnet);
+        const range = c ? `${n2ip(c.net + 1)} à ${n2ip(c.bcast - 1)}` : 'cette plage';
+        lanBox.replaceChildren(
+          h('p', null, h('strong', null, 'Une vraie IP sur votre réseau local, même en Wi-Fi. '),
+            `Un pont Wi-Fi est impossible (la borne n’accepte qu’une adresse matérielle par appareil). Ici, Unraid réserve une petite plage de votre réseau local (${up.ip ? up.ip.split('/')[0].replace(/\.\d+$/, '.x') : 'LAN'}), la route vers les VM et répond à leur place sur le Wi-Fi : votre Mac, votre téléphone et la box les joignent directement.`),
+          h('p', null, h('strong', null, 'Important : '), `vérifiez que la box ne distribue pas ${range} (plage DHCP de la box), sinon deux appareils pourraient avoir la même adresse.`),
+          h('p', { class: 'vmnet-muted' }, 'Limite : la découverte automatique (diffusion, mDNS, Steam Remote Play « auto ») ne traverse pas ; ajoutez la machine par son IP. Avec un câble branché sur br0, préférez br0.'));
+      },
       validate: v => {
         if (!e && !/^[A-Za-z0-9][A-Za-z0-9_-]{0,30}$/.test(v.name)) return 'Nom invalide.';
         if (!cidr(v.subnet)) return 'Sous-réseau invalide (exemple : 10.10.10.0/24).';
@@ -3522,6 +3913,9 @@ exit 0
 
   /** Relie un élément (VM, conteneur, routeur) à un réseau ou pont. */
   VMNet.dlg.link = async function (sourceId, targetId) {
+    // Glisser une VM sur « LAN / Internet » : Wi-Fi direct.
+    const w = ((VMNet.state || {}).uplink || {}).wifi_direct;
+    if (targetId === 'uplink' && w) targetId = 'wifi:' + w.dev;
     const src = VMNet.find(sourceId);
     const tgt = VMNet.find(targetId);
     if (!src || !tgt) return null;
@@ -3561,18 +3955,96 @@ exit 0
 
   /* ---------------- Cartes réseau des VM ---------------- */
 
-  /** Réseaux et ponts qu'une carte de VM peut rejoindre. */
-  function nicTargets(st, exclude) {
+  /** Wi-Fi direct proposé ? (Unraid en Wi-Fi 7.1+ : interface shim-wlan0) */
+  const wifiDirect = st => ((st.uplink || {}).wifi_direct) || null;
+  const isWifiTarget = t => typeof t === 'string' && t.startsWith('wifi:');
+  const bridgeOf = id => (VMNet.find(id) || {}).obj || null;
+
+  /**
+   * Réseaux et ponts qu'une carte de VM peut rejoindre, comme la liste « Source réseau » d'Unraid :
+   * tous les ponts (y compris le Wi-Fi), le réseau local d'abord. noWifi : pas de Wi-Fi direct (changement de réseau).
+   */
+  function nicTargets(st, exclude, noWifi) {
     const opts = [{ value: '', label: 'Choisir…' }];
-    (st.networks || []).forEach(n => {
-      if ('net:' + n.name === exclude) return;
-      opts.push({ value: 'net:' + n.name, label: n.name + (n.subnet ? ' (' + n.subnet + ')' : ' (niveau 2)') + (n.active ? '' : ' — arrêté'), disabled: !n.active });
-    });
-    (st.bridges || []).forEach(b => {
-      if (b.id === exclude) return;
-      opts.push({ value: b.id, label: VMNet.targetLabel(b.id) + (b.apipa || !b.link ? ' — pas de câble' : '') });
-    });
+    const brName = n => n.bridge ? `${n.name} (${n.bridge})` : n.name;
+    (st.networks || []).filter(n => n.mode === 'lan' && 'net:' + n.name !== exclude).forEach(n => opts.push({
+      value: 'net:' + n.name, label: `🏠 ${brName(n)} — sa propre IP sur le réseau local (${n.subnet}, via Wi-Fi)` + (n.active ? '' : ' — arrêté'), disabled: !n.active }));
+    const w = wifiDirect(st);
+    if (w && !noWifi && 'wifi:' + w.dev !== exclude) opts.push(w.available
+      ? { value: 'wifi:' + w.dev, label: `🏠 ${w.dev} — Wi-Fi direct, comme dans Unraid : sa propre IP sur le réseau local (IP fixe, une seule VM allumée à la fois)` }
+      : { value: 'wifi:' + w.dev, label: `${w.dev} — Wi-Fi direct indisponible (${w.reason})`, disabled: true });
+    (st.bridges || []).filter(b => b.id !== exclude).forEach(b => opts.push(b.link
+      ? { value: b.id, label: `🏠 ${VMNet.targetLabel(b.id)} — sa propre IP sur le réseau local (câble, IP donnée par la box)` }
+      : { value: b.id, label: `${VMNet.targetLabel(b.id)} — pont sur le port Ethernet (pas de câble branché pour l’instant)` }));
+    (st.networks || []).filter(n => n.mode !== 'lan' && 'net:' + n.name !== exclude).forEach(n => opts.push({
+      value: 'net:' + n.name, label: brName(n) + ' — ' + VMNet.modeLabel(n.mode) + (n.subnet ? ' (' + n.subnet + ')' : '') + (n.active ? '' : ' — arrêté'), disabled: !n.active }));
     return opts;
+  }
+
+  /** Avertissement quand on choisit un pont dont le port n'a pas de câble. */
+  function noCableBox(st, target) {
+    const b = target && target.startsWith('br:') ? bridgeOf(target) : null;
+    if (!b || b.link) return null;
+    return h('p', { class: 'vmnet-warn-box' }, `${VMNet.targetLabel(target)} n’a pas de câble branché : la carte sera ajoutée, mais la VM n’aura pas de réseau par là tant qu’un câble n’est pas branché sur le port Ethernet.` +
+      (wifiDirect(st) && wifiDirect(st).available ? ' Pour le réseau local via le Wi-Fi, choisissez plutôt le Wi-Fi direct ou un réseau « Réseau local (Wi-Fi) ».' : ''));
+  }
+
+  /** Encadré expliquant le Wi-Fi direct. */
+  function wifiBox(st, vm) {
+    const w = wifiDirect(st);
+    if (!w) return null;
+    const net = (st.uplink || {});
+    const users = Object.keys(w.vms || {}).filter(x => x !== vm.name);
+    return h('div', { class: 'vmnet-info-box' },
+      h('p', null, h('strong', null, 'Wi-Fi direct (comme « wlan0 » dans le formulaire VM d’Unraid). '),
+        `La VM partage le Wi-Fi d’Unraid et a sa propre IP sur votre réseau local (${net.ip && cidr(net.ip) ? n2ip(cidr(net.ip).net) + '/' + net.ip.split('/')[1] : 'celui de la box'}).`),
+      h('p', null, '• IP fixe obligatoire, à régler aussi dans la VM (la box ne lui donnera pas d’adresse) : le plugin vous indique quoi mettre après l’ajout ;'),
+      h('p', null, '• une seule VM allumée à la fois en Wi-Fi direct' + (users.length ? ` (déjà configuré pour : ${users.join(', ')})` : '') + ' ;'),
+      h('p', null, '• le plugin déclare cette IP sur Unraid (shim-wlan0) et la remet après une reconnexion du Wi-Fi.'));
+  }
+
+  /** Après l'ajout en Wi-Fi direct : ce qu'il faut régler dans la VM. */
+  VMNet.dlg.wifiStatic = function (vmName, s) {
+    const row = (k, v) => h('tr', null, h('th', null, k), h('td', null, h('code', null, v)));
+    return VMNet.modal({
+      title: `Réglages réseau à faire dans « ${vmName} »`,
+      body: h('div', null,
+        h('p', { class: 'vmnet-p' }, 'En Wi-Fi direct, la box ne donne pas d’adresse à la VM : réglez ces valeurs dans le système de la VM (adresse IPv4 manuelle).'),
+        h('table', { class: 'vmnet-table vmnet-kv' }, row('Adresse IP', s.ip), row('Masque', `${s.mask} (/${s.prefix})`), row('Passerelle', s.gw), row('DNS', s.dns)),
+        h('p', { class: 'vmnet-muted vmnet-small' }, 'Windows : Paramètres → Réseau → Ethernet → Attribution d’IP → Manuelle. Linux (NetworkManager) :'),
+        h('pre', { class: 'vmnet-pre' }, `nmcli con mod "$(nmcli -g NAME con show --active | head -1)" ipv4.method manual ipv4.addresses ${s.ip}/${s.prefix} ipv4.gateway ${s.gw} ipv4.dns ${s.dns}\nnmcli con up "$(nmcli -g NAME con show --active | head -1)"`))
+    });
+  };
+
+  /** Carte Wi-Fi direct ajoutée hors du plugin (formulaire d'Unraid) : indiquer son IP fixe. */
+  VMNet.dlg.wifiIp = async function (vm, iface) {
+    const st = VMNet.state || {};
+    const w = wifiDirect(st) || {};
+    const r = await VMNet.form({
+      title: `IP de « ${vm.name} » en Wi-Fi direct`,
+      intro: 'Indiquez l’IP fixe réglée dans la VM : le plugin la déclare sur Unraid (shim-wlan0), sans quoi la VM ne reçoit rien.',
+      fields: [{ name: 'ip', label: 'IP fixe de la VM', value: iface.ip || w.suggest || '', placeholder: w.suggest || '192.168.1.50' }],
+      validate: v => ip2n(v.ip) === null ? 'Adresse IP invalide.' : '',
+      submit: 'Enregistrer',
+      send: v => ['wifi_set_ip', { vm: vm.name, ip: v.ip }, 'IP enregistrée.']
+    });
+    if (r && r.static) await VMNet.dlg.wifiStatic(vm.name, r.static);
+    return r;
+  };
+
+  /** Encadré « réseau local » : comment obtenir une IP de la box selon la connexion d'Unraid. */
+  function lanHint(st, onCreate) {
+    const up = st.uplink || {};
+    const hasLan = (st.networks || []).some(n => n.mode === 'lan') || (st.bridges || []).some(b => b.link);
+    if (hasLan || !up.wifi) return null;
+    const w = up.wifi_direct && up.wifi_direct.available ? up.wifi_direct : null;
+    return h('div', { class: 'vmnet-info-box' },
+      h('p', null, h('strong', null, 'Une IP sur votre réseau local ? '),
+        'Unraid est en Wi-Fi et br0 n’a pas de câble (le Wi-Fi n’accepte qu’une adresse matérielle par appareil). ' + (w ? 'Trois solutions :' : 'Deux solutions :')),
+      w ? h('p', null, `• « ${w.dev} — Wi-Fi direct » dans la liste ci-dessous, comme dans Unraid : une seule VM allumée à la fois, avec une IP fixe ;`) : null,
+      h('p', null, '• créer un réseau « Réseau local (Wi-Fi) » : plusieurs VM, IP données par DHCP dans une petite plage de votre réseau (' + (up.lan_suggest || 'une petite plage') + '), joignables depuis votre Mac et la box ;'),
+      h('p', null, '• ou brancher un câble réseau sur le NUC : br0 donnera alors aux VM une IP de la box, avec la découverte automatique.'),
+      up.lan_suggest && onCreate ? h('p', null, h('button', { type: 'button', class: 'vmnet-btn vmnet-sm vmnet-lan-btn', onclick: onCreate }, 'Créer le réseau local via Wi-Fi')) : null);
   }
 
   function modelOptions(vm) {
@@ -3594,36 +4066,53 @@ exit 0
 
   const nicDone = r => r.pending
     ? { msg: `Carte réseau ajoutée à la configuration : elle sera active au prochain démarrage de la VM (${r.reason}).`, type: 'warn' }
-    : `Carte réseau ajoutée (${r.model}, MAC ${r.mac}).`;
+    : r.wifi ? `Carte Wi-Fi direct ajoutée (IP ${r.static.ip}).` : `Carte réseau ajoutée (${r.model}, MAC ${r.mac}).`;
 
   /** Ajouter une carte réseau à une VM (target facultatif : réseau déjà choisi, par glisser-déposer). */
   VMNet.dlg.addNic = async function (vm, target) {
     const st = VMNet.state || {};
     const running = vm.state === 'running';
+    let wantLan = false;
+    // Réseau déjà choisi (glisser-déposer) : pas d'encadré.
+    const hint = target ? null : lanHint(st, ev => { wantLan = true; ev.target.closest('.vmnet-modal').querySelector('.vmnet-x').click(); });
     const v = await VMNet.form({
       title: `Nouvelle carte réseau pour « ${vm.name} »`,
       intro: running
         ? 'La VM est allumée : la carte est branchée à chaud si la VM le permet. Sinon (machine q35 sans emplacement libre, GPU en passthrough…), elle est enregistrée et sera active au prochain démarrage de la VM.'
         : 'La carte sera active au prochain démarrage de la VM.',
       fields: [
+        hint ? { name: 'lanhint', type: 'info', value: hint } : null,
         { name: 'target', label: 'Réseau', type: 'select', value: target || '', options: nicTargets(st, '') },
+        wifiBox(st, vm) ? { name: 'wifiinfo', type: 'info', value: wifiBox(st, vm), show: v => isWifiTarget(v.target) } : null,
+        { name: 'wifi_ip', label: 'IP fixe de la VM sur le réseau local', value: (wifiDirect(st) || {}).suggest || '', placeholder: (wifiDirect(st) || {}).suggest || '192.168.1.50',
+          help: 'Une adresse libre de votre réseau, hors de la plage DHCP de la box si possible.', show: v => isWifiTarget(v.target) },
+        ...(st.bridges || []).filter(b => !b.link).map(b => ({ name: 'nocable_' + b.name.replace(/\W/g, '_'), type: 'info', value: noCableBox(st, b.id), show: v => v.target === b.id })),
         { name: 'model', label: 'Modèle de carte', type: 'select', value: 'auto', options: modelOptions(vm),
           help: 'Windows sans pilotes virtio ne verra pas une carte virtio : choisissez alors e1000.' },
         { name: 'fixed', label: 'Donner une IP fixe à cette carte (réservation DHCP)', type: 'checkbox', value: false, show: v => !!canReserveOn(st, v.target) },
         { name: 'reserve_ip', label: 'IP fixe', placeholder: 'ex. 10.10.10.20', show: v => v.fixed && !!canReserveOn(st, v.target) }
-      ],
+      ].filter(Boolean),
       change: (v, ui) => {
         const n = canReserveOn(st, v.target);
         if (n) ui.placeholder('reserve_ip', n2ip(cidr(n.subnet).net + 10));
       },
       validate: v => {
         if (!v.target) return 'Choisissez un réseau.';
+        if (isWifiTarget(v.target) && ip2n(v.wifi_ip) === null) return 'Indiquez l’IP fixe de la VM (ex. ' + ((wifiDirect(st) || {}).suggest || '192.168.1.50') + ').';
         if (v.fixed && canReserveOn(st, v.target) && ip2n(v.reserve_ip) === null) return 'Adresse IP invalide.';
         return '';
       },
       submit: 'Ajouter la carte',
-      send: v => ['link_vm', { vm: vm.name, target: v.target, model: v.model, reserve_ip: v.fixed && canReserveOn(st, v.target) ? v.reserve_ip : '' }, nicDone]
+      send: v => ['link_vm', { vm: vm.name, target: v.target, model: v.model,
+        reserve_ip: isWifiTarget(v.target) ? v.wifi_ip : (v.fixed && canReserveOn(st, v.target) ? v.reserve_ip : '') }, nicDone]
     });
+    if (v && v.wifi && v.static) await VMNet.dlg.wifiStatic(vm.name, v.static);
+    if (wantLan) {
+      // Création du réseau local via Wi-Fi, puis retour à la carte réseau avec ce réseau choisi.
+      const r = await VMNet.dlg.network(null, { mode: 'lan', name: 'reseau-local' });
+      if (r && r.name) return VMNet.dlg.addNic((VMNet.state.vms || []).find(x => x.name === vm.name) || vm, 'net:' + r.name);
+      return null;
+    }
     return v || null;
   };
 
@@ -3637,10 +4126,12 @@ exit 0
       intro: `« ${vm.name} » : la carte passe de « ${from} » au réseau choisi. Elle garde son adresse MAC et son modèle.` +
         (running ? ' La VM est allumée : le changement est fait à chaud si possible, sinon au prochain démarrage.' : ''),
       fields: [
-        { name: 'target', label: 'Nouveau réseau', type: 'select', value: '', options: nicTargets(st, iface.target) },
+        lanHint(st, null) ? { name: 'lanhint', type: 'info', value: h('p', { class: 'vmnet-muted vmnet-small' }, 'Pour une IP sur votre réseau local alors qu’Unraid est en Wi-Fi : créez d’abord un réseau « Réseau local (Wi-Fi) » (bouton « + Réseau »).') } : null,
+        { name: 'target', label: 'Nouveau réseau', type: 'select', value: '', options: nicTargets(st, iface.target, true) },
+        ...(st.bridges || []).filter(b => !b.link).map(b => ({ name: 'nocable_' + b.name.replace(/\W/g, '_'), type: 'info', value: noCableBox(st, b.id), show: v => v.target === b.id })),
         { name: 'fixed', label: 'Donner une IP fixe à cette carte dans le nouveau réseau', type: 'checkbox', value: false, show: v => !!canReserveOn(st, v.target) },
         { name: 'reserve_ip', label: 'IP fixe', placeholder: 'ex. 10.10.10.20', show: v => v.fixed && !!canReserveOn(st, v.target) }
-      ],
+      ].filter(Boolean),
       change: (v, ui) => {
         const n = canReserveOn(st, v.target);
         if (n) ui.placeholder('reserve_ip', n2ip(cidr(n.subnet).net + 10));
@@ -4049,8 +4540,8 @@ exit 0
     const upId = upBridge ? upBridge.id : 'uplink';
 
     (st.networks || []).forEach(n => {
-      if ((n.mode === 'nat' || n.mode === 'route') && nodes.has(upId))
-        edges.push({ id: 'e:up:' + n.id, from: n.id, to: upId, kind: 'uplink', label: n.mode === 'nat' ? 'NAT' : 'routé' });
+      if ((n.mode === 'nat' || n.mode === 'route' || n.mode === 'lan') && nodes.has(upId))
+        edges.push({ id: 'e:up:' + n.id, from: n.id, to: upId, kind: 'uplink', label: n.mode === 'nat' ? 'NAT' : n.mode === 'lan' ? 'réseau local' : 'routé' });
     });
     (st.routers || []).forEach(r => {
       if (r.nat && r.links.length && nodes.has(upId)) edges.push({ id: 'e:up:' + r.id, from: r.id, to: upId, kind: 'uplink', label: 'NAT' });
@@ -4059,8 +4550,11 @@ exit 0
       });
     });
     (st.vms || []).forEach(vm => vm.ifaces.forEach(i => {
-      if (i.target && nodes.has(i.target))
-        edges.push({ id: 'e:vm:' + vm.id + '>' + i.mac, from: vm.id, to: i.target, kind: 'vm', label: i.ip || (i.pending === 'add' ? 'au redémarrage' : ''),
+      // Wi-Fi direct : la VM est reliée à la sortie Wi-Fi d'Unraid.
+      const to = i.target && i.target.startsWith('wifi:') ? 'uplink' : i.target;
+      if (to && nodes.has(to))
+        edges.push({ id: 'e:vm:' + vm.id + '>' + i.mac, from: vm.id, to, kind: 'vm',
+                     label: (i.ip || (i.pending === 'add' ? 'au redémarrage' : (to === 'uplink' ? 'IP à indiquer' : ''))) + (to === 'uplink' ? ' · Wi-Fi direct' : ''),
                      off: vm.state !== 'running', pending: !!i.pending, data: { vm, iface: i } });
         // Carte qui changera de réseau au prochain démarrage : lien en pointillés vers le futur réseau.
         if (i.pending === 'move' && i.next_target && nodes.has(i.next_target) && i.next_target !== i.target)
@@ -4330,6 +4824,8 @@ exit 0
     if (tgt.kind === 'px') return src.kind === 'vm' || src.kind === 'ct';
     if (tgt.kind === 'net') return true;
     if (tgt.kind === 'br') return src.kind !== 'rt';
+    // Wi-Fi direct : une VM vers la sortie Wi-Fi (comme « wlan0 » dans le formulaire d'Unraid).
+    if (tgt.kind === 'uplink') { const w = (lastState && lastState.uplink || {}).wifi_direct; return src.kind === 'vm' && !!(w && w.available); }
     return false;
   }
 
@@ -4437,7 +4933,9 @@ exit 0
     const st = lastState;
     const opts = [h('option', { value: '' }, 'Relier à…')];
     (st.networks || []).filter(n => n.active && canLink(src, { kind: 'net', id: n.id })).forEach(n => opts.push(h('option', { value: n.id }, n.name)));
-    if (src.kind !== 'rt') (st.bridges || []).forEach(b => opts.push(h('option', { value: b.id }, V.targetLabel(b.id))));
+    if (src.kind !== 'rt') (st.bridges || []).forEach(b => opts.push(h('option', { value: b.id }, V.targetLabel(b.id) + (b.link ? '' : ' (sans câble)'))));
+    const w = (st.uplink || {}).wifi_direct;
+    if (src.kind === 'vm' && w && w.available) opts.push(h('option', { value: 'wifi:' + w.dev }, w.dev + ' (Wi-Fi direct)'));
     const sel = h('select', { class: 'vmnet-select-sm', onchange: () => { if (sel.value) { V.dlg.link(src.id, sel.value); sel.value = ''; } } }, opts);
     return h('div', { class: 'vmnet-pick' }, sel);
   }
@@ -4485,12 +4983,12 @@ exit 0
           h('li', null, 'Déplacez les éléments à la souris : la disposition est mémorisée.')),
         h('h4', { class: 'vmnet-h4' }, 'Légende'),
         h('div', { class: 'vmnet-legend' },
-          ['nat', 'isolated', 'route', 'l2'].map(m => h('div', null, h('span', { class: 'vmnet-chip vn-chip-' + m }), V.modeLabel(m))),
+          ['nat', 'isolated', 'route', 'l2', 'lan'].map(m => h('div', null, h('span', { class: 'vmnet-chip vn-chip-' + m }), V.modeLabel(m))),
           h('div', null, h('span', { class: 'vmnet-chip vn-chip-br' }), 'Pont / VLAN Unraid'),
           h('div', null, h('span', { class: 'vmnet-line-sample vn-ls-ct' }), 'Lien conteneur'),
           h('div', null, h('span', { class: 'vmnet-line-sample vn-ls-rt' }), 'Lien routeur'),
           h('div', null, h('span', { class: 'vmnet-line-sample vn-ls-px' }), 'Frontend (proxy)')),
-        st.uplink && st.uplink.wifi ? h('p', { class: 'vmnet-warn-box' }, 'Unraid est connecté en Wi-Fi : les VM ne peuvent pas utiliser br0. Utilisez un réseau NAT, ou branchez un câble Ethernet.') : null
+        st.uplink && st.uplink.wifi ? h('p', { class: 'vmnet-warn-box' }, 'Unraid est connecté en Wi-Fi : br0 n’a pas de câble. Pour qu’une VM ait sa propre IP sur votre réseau local : « Wi-Fi direct » (une VM à la fois, IP fixe ; reliez la VM à « LAN / Internet ») ou un réseau « Réseau local (Wi-Fi) » (plusieurs VM, DHCP). Pour Internet seulement, un réseau NAT suffit.') : null
       );
       return;
     }
@@ -4501,11 +4999,13 @@ exit 0
       if (e.kind === 'vm') {
         const { vm, iface } = e.data;
         const n = netOf(iface.target);
-        parts.push(kv('VM', vm.name), kv('Réseau', V.targetLabel(iface.target)), kv('MAC', iface.mac), kv('IP', iface.ip || '—'), kv('Modèle', iface.model),
-          iface.pending ? h('p', { class: 'vmnet-warn-box' }, 'En attente : ' + V.pendingText(iface) + '. La VM est allumée et ne permet pas ce changement à chaud : redémarrez-la pour l’appliquer.') : null,
+        const wifi = (iface.target || '').startsWith('wifi:');
+        parts.push(kv('VM', vm.name), kv('Réseau', V.targetLabel(iface.target)), kv('MAC', iface.mac), kv('IP', iface.ip || (wifi ? 'à indiquer' : '—')), kv('Modèle', iface.model),
+          iface.pending ? h('p', { class: 'vmnet-warn-box' }, 'En attente : ' + V.pendingText(iface) + (wifi ? ' (le Wi-Fi direct ne sert qu’une VM allumée à la fois, ou la VM ne permet pas l’ajout à chaud).' : '. La VM est allumée et ne permet pas ce changement à chaud : redémarrez-la pour l’appliquer.')) : null,
+          wifi ? h('p', { class: 'vmnet-muted vmnet-small' }, 'Wi-Fi direct : IP fixe réglée dans la VM, une seule VM allumée à la fois.') : null,
           iface.pending === 'remove' ? null : h('div', { class: 'vmnet-actions' },
             n && n.services_by !== 'none' && !n.dhcp.hosts.some(r => r.mac === iface.mac) ? btn('Donner une IP fixe', () => V.dlg.addReservation(n, iface.mac, vm.name.toLowerCase().replace(/[^a-z0-9-]+/g, '-'))) : null,
-            btn('Changer de réseau', () => V.dlg.moveNic(vm, iface)),
+            wifi ? btn(iface.ip ? 'Changer l’IP' : 'Indiquer son IP', () => V.dlg.wifiIp(vm, iface), iface.ip ? '' : 'vmnet-primary') : btn('Changer de réseau', () => V.dlg.moveNic(vm, iface)),
             btn('Retirer la carte', () => V.act.unlinkVm(vm, iface), 'vmnet-danger')));
       } else if (e.kind === 'ct') {
         const { ct, link } = e.data;
@@ -4564,12 +5064,13 @@ exit 0
       parts.push(h('h4', { class: 'vmnet-h4' }, o.name), kv('État', o.state === 'running' ? 'allumée' : o.state));
       o.ifaces.forEach(i => {
         const net = netOf(i.target);
+        const wifi = (i.target || '').startsWith('wifi:');
         parts.push(h('div', { class: 'vmnet-card' },
-          kv('Réseau', V.targetLabel(i.target || i.source)), kv('MAC', i.mac), kv('Modèle', i.model && i.model !== '-' ? i.model : '—'), kv('IP', i.ip || '—'),
-          i.pending ? h('p', { class: 'vmnet-warn-box' }, 'En attente : ' + V.pendingText(i) + ' (la VM est allumée et ne permet pas ce changement à chaud).') : null,
+          kv('Réseau', V.targetLabel(i.target || i.source)), kv('MAC', i.mac), kv('Modèle', i.model && i.model !== '-' ? i.model : '—'), kv('IP', i.ip || (wifi ? 'à indiquer' : '—')),
+          i.pending ? h('p', { class: 'vmnet-warn-box' }, 'En attente : ' + V.pendingText(i) + (wifi ? ' (le Wi-Fi direct ne sert qu’une VM allumée à la fois, ou la VM ne permet pas l’ajout à chaud).' : ' (la VM est allumée et ne permet pas ce changement à chaud).')) : null,
           i.pending === 'remove' ? null : h('div', { class: 'vmnet-actions' },
             net && net.services_by !== 'none' && !net.dhcp.hosts.some(r => r.mac === i.mac) ? btn('IP fixe', () => V.dlg.addReservation(net, i.mac, o.name.toLowerCase().replace(/[^a-z0-9-]+/g, '-'))) : null,
-            btn('Changer de réseau', () => V.dlg.moveNic(o, i)),
+            wifi ? btn(i.ip ? 'Changer l’IP' : 'Indiquer son IP', () => V.dlg.wifiIp(o, i), i.ip ? '' : 'vmnet-primary') : btn('Changer de réseau', () => V.dlg.moveNic(o, i)),
             btn('Retirer', () => V.act.unlinkVm(o, i), 'vmnet-danger-text'))));
       });
       if (!o.ifaces.length) parts.push(h('p', { class: 'vmnet-muted' }, 'Aucune carte réseau.'));
@@ -4601,7 +5102,11 @@ exit 0
         h('p', { class: 'vmnet-muted' }, 'Pont géré par Unraid (Réglages → Paramètres réseau). Les VM reliées ici sont directement sur votre réseau local' + (o.vlan !== null ? ' dans le VLAN ' + o.vlan : '') + '.'));
     } else if (n.kind === 'uplink') {
       parts.push(h('h4', { class: 'vmnet-h4' }, 'Sortie vers le LAN / Internet'), kv('Interface', o.dev + (o.wifi ? ' (Wi-Fi)' : '')), kv('Adresse', o.ip || '—'), kv('Passerelle', o.gw || '—'),
-        o.wifi ? h('p', { class: 'vmnet-warn-box' }, 'Connexion Wi-Fi : un pont ne peut pas passer par le Wi-Fi. Les réseaux NAT fonctionnent, br0 non.') : null);
+        o.wifi ? h('p', { class: 'vmnet-warn-box' }, 'Connexion Wi-Fi : br0 (port Ethernet) n’a pas de câble. Pour donner à une VM sa propre IP sur votre réseau local : « Wi-Fi direct » (comme wlan0 dans Unraid : une VM à la fois, IP fixe) ou un réseau « Réseau local (Wi-Fi) » (plusieurs VM, DHCP) ; les réseaux NAT donnent Internet.') : null,
+        o.wifi_direct ? kv('Wi-Fi direct', o.wifi_direct.available ? (Object.keys(o.wifi_direct.vms || {}).map(k => k + ' (' + o.wifi_direct.vms[k].ip + ')').join(', ') || 'disponible, aucune VM') : 'indisponible : ' + o.wifi_direct.reason) : null,
+        o.wifi_direct && o.wifi_direct.available ? h('p', { class: 'vmnet-muted vmnet-small' }, 'Glissez une VM sur ce bloc (ou « + Carte réseau » → ' + o.wifi_direct.dev + ') pour la brancher en Wi-Fi direct.') : null,
+        o.wifi && o.lan_suggest && !(lastState.networks || []).some(n => n.mode === 'lan')
+          ? h('div', { class: 'vmnet-actions' }, btn('+ Réseau local (Wi-Fi)', () => V.dlg.network(null, { mode: 'lan', name: 'reseau-local' }), 'vmnet-primary')) : null);
     }
     panel.replaceChildren(...parts.filter(Boolean));
   }
@@ -4685,7 +5190,7 @@ exit 0
   let root = null;
   const open = new Set();
 
-  function badge(text, cls) { return h('span', { class: 'vmnet-badge ' + (cls || '') }, text); }
+  function badge(text, cls, title) { return h('span', { class: 'vmnet-badge ' + (cls || ''), title }, text); }
   function stateBadge(on, onText, offText) { return badge(on ? onText : offText, on ? 'vmnet-on' : 'vmnet-off'); }
   function btn(label, onclick, cls, title) { return h('button', { type: 'button', class: 'vmnet-btn vmnet-sm ' + (cls || ''), onclick, title }, label); }
 
@@ -4744,8 +5249,11 @@ exit 0
       h('div', { class: 'vmnet-svc' },
         stateBadge(st.services.libvirt, 'Service VM actif', 'Service VM arrêté'),
         stateBadge(st.services.docker, 'Docker actif', 'Docker arrêté'),
-        st.uplink && st.uplink.wifi ? badge('Unraid est en Wi-Fi : br0 inutilisable par les VM', 'vmnet-warn') : null),
+        st.uplink && st.uplink.wifi ? badge('Unraid est en Wi-Fi : br0 sans câble', 'vmnet-warn',
+          'Pour une IP sur votre réseau local : « Wi-Fi direct » (+ Carte réseau → ' + ((st.uplink.wifi_direct || {}).dev || 'wlan0') + ', une VM à la fois) ou un « Réseau local (Wi-Fi) » (plusieurs VM).') : null),
       h('div', { class: 'vmnet-grow' }),
+      st.uplink && st.uplink.wifi && st.uplink.lan_suggest && !(st.networks || []).some(n => n.mode === 'lan')
+        ? btn('+ Réseau local (Wi-Fi)', () => V.dlg.network(null, { mode: 'lan', name: 'reseau-local' }), '', 'Les VM auront leur propre IP sur votre réseau local') : null,
       btn('+ Réseau', () => V.dlg.network(), 'vmnet-primary'),
       btn('+ Routeur', () => V.dlg.router(), '', st.services.docker ? '' : 'Docker requis'),
       btn('Réappliquer', () => V.act.reapply(), '', 'Recrée les réseaux Docker et rebranche conteneurs et routeurs'),
@@ -4809,7 +5317,10 @@ exit 0
         h('span', { class: 'vmnet-muted vmnet-small' }, ' ' + (i.model && i.model !== '-' ? i.model : '')),
         i.ip ? h('span', { class: 'vmnet-mono' }, ' · ' + i.ip) : null,
         i.pending ? badge(V.pendingText(i), 'vmnet-warn', 'La VM est allumée : ce changement sera appliqué à son prochain démarrage.') : null,
-        ' ', i.pending === 'remove' ? null : h('button', { type: 'button', class: 'vmnet-link-btn', onclick: () => V.dlg.moveNic(vm, i) }, 'changer de réseau'),
+        (i.target || '').startsWith('wifi:') && !i.ip ? badge('IP à indiquer', 'vmnet-warn', 'Carte Wi-Fi direct ajoutée hors du plugin : indiquez l’IP fixe réglée dans la VM.') : null,
+        ' ', i.pending === 'remove' ? null : (i.target || '').startsWith('wifi:')
+          ? h('button', { type: 'button', class: 'vmnet-link-btn', onclick: () => V.dlg.wifiIp(vm, i) }, i.ip ? 'changer l’IP' : 'indiquer l’IP')
+          : h('button', { type: 'button', class: 'vmnet-link-btn', onclick: () => V.dlg.moveNic(vm, i) }, 'changer de réseau'),
         ' ', i.pending === 'remove' ? null : h('button', { type: 'button', class: 'vmnet-link-btn vmnet-danger-text', onclick: () => V.act.unlinkVm(vm, i) }, 'retirer'))) : h('span', { class: 'vmnet-muted' }, 'aucune carte réseau')),
       h('td', { class: 'vmnet-right' }, btn('+ Carte réseau', () => V.dlg.addNic(vm), 'vmnet-primary'))));
     const vmTable = vmRows.length ? h('table', { class: 'vmnet-table' },

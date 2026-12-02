@@ -32,14 +32,15 @@
 
   VMNet.modeLabel = function (mode) {
     return ({
-      isolated: 'Isolé', nat: 'NAT (Internet)', route: 'Routé', l2: 'Niveau 2', bridge: 'Pont', other: 'Avancé'
+      isolated: 'Isolé', nat: 'NAT (Internet)', route: 'Routé', l2: 'Niveau 2', lan: 'Réseau local (Wi-Fi)', bridge: 'Pont', other: 'Avancé'
     })[mode] || mode;
   };
   VMNet.modeHelp = {
     isolated: 'Les VM se voient entre elles et voient Unraid. Pas d’accès Internet.',
     nat: 'Les VM accèdent à Internet via Unraid. Le reste du réseau local ne les voit pas.',
     route: 'Les VM sont joignables depuis le réseau local (ajoutez une route statique vers ce sous-réseau sur votre box).',
-    l2: 'Simple « câble virtuel » sans aucun service. À utiliser avec un routeur virtuel qui fournit DHCP/DNS.'
+    l2: 'Simple « câble virtuel » sans aucun service. À utiliser avec un routeur virtuel qui fournit DHCP/DNS.',
+    lan: 'Les VM ont leur propre IP sur votre réseau local (comme br0), alors qu’Unraid est en Wi-Fi.'
   };
 
   /* ---------------- IPv4 côté interface ---------------- */
@@ -133,6 +134,7 @@
     const st = VMNet.state || {};
     if (id === 'uplink') return { kind: 'uplink', obj: st.uplink };
     if (id === 'px') return { kind: 'px', obj: st.proxy };
+    if (id.startsWith('wifi:')) { const w = (st.uplink || {}).wifi_direct; return w && 'wifi:' + w.dev === id ? { kind: 'wifi', obj: w } : null; }
     const [kind] = id.split(':');
     const lists = { net: st.networks, br: st.bridges, vm: st.vms, ct: st.containers, rt: st.routers };
     const obj = (lists[kind] || []).find(o => o.id === id);
@@ -141,7 +143,8 @@
 
   VMNet.targetLabel = function (target) {
     const f = VMNet.find(target);
-    if (!f) return target.replace(/^(net|br):/, '');
+    if (!f) return target.startsWith('wifi:') ? target.slice(5) + ' (Wi-Fi direct)' : target.replace(/^(net|br):/, '');
+    if (f.kind === 'wifi') return f.obj.dev + ' (Wi-Fi direct)';
     if (f.kind === 'net') return f.obj.name;
     if (f.kind === 'br') return f.obj.vlan !== null ? `${f.obj.name} (VLAN ${f.obj.vlan})` : f.obj.name;
     return target;
@@ -322,22 +325,28 @@
 
   /* ---------------- Fenêtres métier ---------------- */
 
-  VMNet.dlg.network = async function (existing) {
+  VMNet.dlg.network = async function (existing, preset) {
     const st = VMNet.state || {};
     const e = existing || null;
+    const pre = preset || {};
+    const up = st.uplink || {};
     const ipv = (s) => s === '' || ip2n(s) !== null;
+    const mode0 = e ? e.mode : (pre.mode || 'isolated');
+    let lastMode = mode0;
+    const lanBox = h('div', { class: 'vmnet-info-box' });
     const v = await VMNet.form({
       title: e ? `Modifier le réseau « ${e.name} »` : 'Nouveau réseau virtuel',
       wide: true,
       intro: e && (e.active ? 'Le réseau sera redémarré pour appliquer les changements ; les VM allumées sont rebranchées automatiquement.' : null),
       fields: [
-        { name: 'name', label: 'Nom', value: e ? e.name : '', placeholder: 'lab', disabled: !!e, help: 'Lettres, chiffres, « - » et « _ ».' },
+        { name: 'name', label: 'Nom', value: e ? e.name : (pre.name || ''), placeholder: 'lab', disabled: !!e, help: 'Lettres, chiffres, « - » et « _ ».' },
         {
-          name: 'mode', label: 'Type', type: 'select', value: e ? e.mode : 'isolated',
-          options: ['isolated', 'nat', 'route', 'l2'].map(m => ({ value: m, label: VMNet.modeLabel(m) + ' — ' + VMNet.modeHelp[m] }))
+          name: 'mode', label: 'Type', type: 'select', value: mode0,
+          options: ['isolated', 'nat', 'route', 'l2', 'lan'].map(m => ({ value: m, label: VMNet.modeLabel(m) + ' — ' + VMNet.modeHelp[m], disabled: m === 'lan' && !up.lan_suggest && !(e && e.mode === 'lan') }))
         },
-        { name: 'subnet', label: 'Sous-réseau', value: e ? e.subnet : VMNet.suggestSubnet(st), placeholder: '10.10.10.0/24' },
-        { name: 'host_ip', label: 'Passerelle (Unraid)', value: e ? e.host_ip : '', placeholder: 'automatique (.1)', show: v => v.mode !== 'l2', help: 'Adresse d’Unraid dans ce réseau : passerelle, DHCP et DNS.' },
+        { name: 'laninfo', type: 'info', value: lanBox, show: v => v.mode === 'lan' },
+        { name: 'subnet', label: 'Sous-réseau', value: e ? e.subnet : (mode0 === 'lan' ? up.lan_suggest : VMNet.suggestSubnet(st)), placeholder: '10.10.10.0/24' },
+        { name: 'host_ip', label: 'Passerelle (Unraid)', value: e ? e.host_ip : '', placeholder: 'automatique (1re adresse du sous-réseau)', show: v => v.mode !== 'l2', help: 'Adresse d’Unraid dans ce réseau : passerelle, DHCP et DNS.' },
         { name: 'dhcp_enabled', label: 'Serveur DHCP (distribue les adresses automatiquement)', type: 'checkbox', value: e ? e.dhcp.enabled : true },
         { name: 'dhcp_start', label: 'Début de plage DHCP', value: e ? e.dhcp.start : '', placeholder: 'automatique', show: v => v.dhcp_enabled },
         { name: 'dhcp_end', label: 'Fin de plage DHCP', value: e ? e.dhcp.end : '', placeholder: 'automatique', show: v => v.dhcp_enabled },
@@ -347,6 +356,21 @@
         { name: 'autostart', label: 'Démarrer automatiquement avec Unraid', type: 'checkbox', value: e ? e.autostart : true },
         { name: 'l2info', type: 'info', value: 'En mode « Niveau 2 », reliez ensuite un routeur virtuel à ce réseau : c’est lui qui fournira DHCP et DNS.', show: v => v.mode === 'l2' }
       ],
+      change: (v, ui) => {
+        // Changement de type : on propose un sous-réseau adapté (une partie du réseau local pour « lan »).
+        if (!e && v.mode !== lastMode) {
+          if (v.mode === 'lan' && up.lan_suggest) ui.set('subnet', up.lan_suggest);
+          else if (lastMode === 'lan') ui.set('subnet', VMNet.suggestSubnet(st));
+          lastMode = v.mode;
+        }
+        const c = cidr(v.subnet);
+        const range = c ? `${n2ip(c.net + 1)} à ${n2ip(c.bcast - 1)}` : 'cette plage';
+        lanBox.replaceChildren(
+          h('p', null, h('strong', null, 'Une vraie IP sur votre réseau local, même en Wi-Fi. '),
+            `Un pont Wi-Fi est impossible (la borne n’accepte qu’une adresse matérielle par appareil). Ici, Unraid réserve une petite plage de votre réseau local (${up.ip ? up.ip.split('/')[0].replace(/\.\d+$/, '.x') : 'LAN'}), la route vers les VM et répond à leur place sur le Wi-Fi : votre Mac, votre téléphone et la box les joignent directement.`),
+          h('p', null, h('strong', null, 'Important : '), `vérifiez que la box ne distribue pas ${range} (plage DHCP de la box), sinon deux appareils pourraient avoir la même adresse.`),
+          h('p', { class: 'vmnet-muted' }, 'Limite : la découverte automatique (diffusion, mDNS, Steam Remote Play « auto ») ne traverse pas ; ajoutez la machine par son IP. Avec un câble branché sur br0, préférez br0.'));
+      },
       validate: v => {
         if (!e && !/^[A-Za-z0-9][A-Za-z0-9_-]{0,30}$/.test(v.name)) return 'Nom invalide.';
         if (!cidr(v.subnet)) return 'Sous-réseau invalide (exemple : 10.10.10.0/24).';
@@ -475,6 +499,9 @@
 
   /** Relie un élément (VM, conteneur, routeur) à un réseau ou pont. */
   VMNet.dlg.link = async function (sourceId, targetId) {
+    // Glisser une VM sur « LAN / Internet » : Wi-Fi direct.
+    const w = ((VMNet.state || {}).uplink || {}).wifi_direct;
+    if (targetId === 'uplink' && w) targetId = 'wifi:' + w.dev;
     const src = VMNet.find(sourceId);
     const tgt = VMNet.find(targetId);
     if (!src || !tgt) return null;
@@ -514,18 +541,96 @@
 
   /* ---------------- Cartes réseau des VM ---------------- */
 
-  /** Réseaux et ponts qu'une carte de VM peut rejoindre. */
-  function nicTargets(st, exclude) {
+  /** Wi-Fi direct proposé ? (Unraid en Wi-Fi 7.1+ : interface shim-wlan0) */
+  const wifiDirect = st => ((st.uplink || {}).wifi_direct) || null;
+  const isWifiTarget = t => typeof t === 'string' && t.startsWith('wifi:');
+  const bridgeOf = id => (VMNet.find(id) || {}).obj || null;
+
+  /**
+   * Réseaux et ponts qu'une carte de VM peut rejoindre, comme la liste « Source réseau » d'Unraid :
+   * tous les ponts (y compris le Wi-Fi), le réseau local d'abord. noWifi : pas de Wi-Fi direct (changement de réseau).
+   */
+  function nicTargets(st, exclude, noWifi) {
     const opts = [{ value: '', label: 'Choisir…' }];
-    (st.networks || []).forEach(n => {
-      if ('net:' + n.name === exclude) return;
-      opts.push({ value: 'net:' + n.name, label: n.name + (n.subnet ? ' (' + n.subnet + ')' : ' (niveau 2)') + (n.active ? '' : ' — arrêté'), disabled: !n.active });
-    });
-    (st.bridges || []).forEach(b => {
-      if (b.id === exclude) return;
-      opts.push({ value: b.id, label: VMNet.targetLabel(b.id) + (b.apipa || !b.link ? ' — pas de câble' : '') });
-    });
+    const brName = n => n.bridge ? `${n.name} (${n.bridge})` : n.name;
+    (st.networks || []).filter(n => n.mode === 'lan' && 'net:' + n.name !== exclude).forEach(n => opts.push({
+      value: 'net:' + n.name, label: `🏠 ${brName(n)} — sa propre IP sur le réseau local (${n.subnet}, via Wi-Fi)` + (n.active ? '' : ' — arrêté'), disabled: !n.active }));
+    const w = wifiDirect(st);
+    if (w && !noWifi && 'wifi:' + w.dev !== exclude) opts.push(w.available
+      ? { value: 'wifi:' + w.dev, label: `🏠 ${w.dev} — Wi-Fi direct, comme dans Unraid : sa propre IP sur le réseau local (IP fixe, une seule VM allumée à la fois)` }
+      : { value: 'wifi:' + w.dev, label: `${w.dev} — Wi-Fi direct indisponible (${w.reason})`, disabled: true });
+    (st.bridges || []).filter(b => b.id !== exclude).forEach(b => opts.push(b.link
+      ? { value: b.id, label: `🏠 ${VMNet.targetLabel(b.id)} — sa propre IP sur le réseau local (câble, IP donnée par la box)` }
+      : { value: b.id, label: `${VMNet.targetLabel(b.id)} — pont sur le port Ethernet (pas de câble branché pour l’instant)` }));
+    (st.networks || []).filter(n => n.mode !== 'lan' && 'net:' + n.name !== exclude).forEach(n => opts.push({
+      value: 'net:' + n.name, label: brName(n) + ' — ' + VMNet.modeLabel(n.mode) + (n.subnet ? ' (' + n.subnet + ')' : '') + (n.active ? '' : ' — arrêté'), disabled: !n.active }));
     return opts;
+  }
+
+  /** Avertissement quand on choisit un pont dont le port n'a pas de câble. */
+  function noCableBox(st, target) {
+    const b = target && target.startsWith('br:') ? bridgeOf(target) : null;
+    if (!b || b.link) return null;
+    return h('p', { class: 'vmnet-warn-box' }, `${VMNet.targetLabel(target)} n’a pas de câble branché : la carte sera ajoutée, mais la VM n’aura pas de réseau par là tant qu’un câble n’est pas branché sur le port Ethernet.` +
+      (wifiDirect(st) && wifiDirect(st).available ? ' Pour le réseau local via le Wi-Fi, choisissez plutôt le Wi-Fi direct ou un réseau « Réseau local (Wi-Fi) ».' : ''));
+  }
+
+  /** Encadré expliquant le Wi-Fi direct. */
+  function wifiBox(st, vm) {
+    const w = wifiDirect(st);
+    if (!w) return null;
+    const net = (st.uplink || {});
+    const users = Object.keys(w.vms || {}).filter(x => x !== vm.name);
+    return h('div', { class: 'vmnet-info-box' },
+      h('p', null, h('strong', null, 'Wi-Fi direct (comme « wlan0 » dans le formulaire VM d’Unraid). '),
+        `La VM partage le Wi-Fi d’Unraid et a sa propre IP sur votre réseau local (${net.ip && cidr(net.ip) ? n2ip(cidr(net.ip).net) + '/' + net.ip.split('/')[1] : 'celui de la box'}).`),
+      h('p', null, '• IP fixe obligatoire, à régler aussi dans la VM (la box ne lui donnera pas d’adresse) : le plugin vous indique quoi mettre après l’ajout ;'),
+      h('p', null, '• une seule VM allumée à la fois en Wi-Fi direct' + (users.length ? ` (déjà configuré pour : ${users.join(', ')})` : '') + ' ;'),
+      h('p', null, '• le plugin déclare cette IP sur Unraid (shim-wlan0) et la remet après une reconnexion du Wi-Fi.'));
+  }
+
+  /** Après l'ajout en Wi-Fi direct : ce qu'il faut régler dans la VM. */
+  VMNet.dlg.wifiStatic = function (vmName, s) {
+    const row = (k, v) => h('tr', null, h('th', null, k), h('td', null, h('code', null, v)));
+    return VMNet.modal({
+      title: `Réglages réseau à faire dans « ${vmName} »`,
+      body: h('div', null,
+        h('p', { class: 'vmnet-p' }, 'En Wi-Fi direct, la box ne donne pas d’adresse à la VM : réglez ces valeurs dans le système de la VM (adresse IPv4 manuelle).'),
+        h('table', { class: 'vmnet-table vmnet-kv' }, row('Adresse IP', s.ip), row('Masque', `${s.mask} (/${s.prefix})`), row('Passerelle', s.gw), row('DNS', s.dns)),
+        h('p', { class: 'vmnet-muted vmnet-small' }, 'Windows : Paramètres → Réseau → Ethernet → Attribution d’IP → Manuelle. Linux (NetworkManager) :'),
+        h('pre', { class: 'vmnet-pre' }, `nmcli con mod "$(nmcli -g NAME con show --active | head -1)" ipv4.method manual ipv4.addresses ${s.ip}/${s.prefix} ipv4.gateway ${s.gw} ipv4.dns ${s.dns}\nnmcli con up "$(nmcli -g NAME con show --active | head -1)"`))
+    });
+  };
+
+  /** Carte Wi-Fi direct ajoutée hors du plugin (formulaire d'Unraid) : indiquer son IP fixe. */
+  VMNet.dlg.wifiIp = async function (vm, iface) {
+    const st = VMNet.state || {};
+    const w = wifiDirect(st) || {};
+    const r = await VMNet.form({
+      title: `IP de « ${vm.name} » en Wi-Fi direct`,
+      intro: 'Indiquez l’IP fixe réglée dans la VM : le plugin la déclare sur Unraid (shim-wlan0), sans quoi la VM ne reçoit rien.',
+      fields: [{ name: 'ip', label: 'IP fixe de la VM', value: iface.ip || w.suggest || '', placeholder: w.suggest || '192.168.1.50' }],
+      validate: v => ip2n(v.ip) === null ? 'Adresse IP invalide.' : '',
+      submit: 'Enregistrer',
+      send: v => ['wifi_set_ip', { vm: vm.name, ip: v.ip }, 'IP enregistrée.']
+    });
+    if (r && r.static) await VMNet.dlg.wifiStatic(vm.name, r.static);
+    return r;
+  };
+
+  /** Encadré « réseau local » : comment obtenir une IP de la box selon la connexion d'Unraid. */
+  function lanHint(st, onCreate) {
+    const up = st.uplink || {};
+    const hasLan = (st.networks || []).some(n => n.mode === 'lan') || (st.bridges || []).some(b => b.link);
+    if (hasLan || !up.wifi) return null;
+    const w = up.wifi_direct && up.wifi_direct.available ? up.wifi_direct : null;
+    return h('div', { class: 'vmnet-info-box' },
+      h('p', null, h('strong', null, 'Une IP sur votre réseau local ? '),
+        'Unraid est en Wi-Fi et br0 n’a pas de câble (le Wi-Fi n’accepte qu’une adresse matérielle par appareil). ' + (w ? 'Trois solutions :' : 'Deux solutions :')),
+      w ? h('p', null, `• « ${w.dev} — Wi-Fi direct » dans la liste ci-dessous, comme dans Unraid : une seule VM allumée à la fois, avec une IP fixe ;`) : null,
+      h('p', null, '• créer un réseau « Réseau local (Wi-Fi) » : plusieurs VM, IP données par DHCP dans une petite plage de votre réseau (' + (up.lan_suggest || 'une petite plage') + '), joignables depuis votre Mac et la box ;'),
+      h('p', null, '• ou brancher un câble réseau sur le NUC : br0 donnera alors aux VM une IP de la box, avec la découverte automatique.'),
+      up.lan_suggest && onCreate ? h('p', null, h('button', { type: 'button', class: 'vmnet-btn vmnet-sm vmnet-lan-btn', onclick: onCreate }, 'Créer le réseau local via Wi-Fi')) : null);
   }
 
   function modelOptions(vm) {
@@ -547,36 +652,53 @@
 
   const nicDone = r => r.pending
     ? { msg: `Carte réseau ajoutée à la configuration : elle sera active au prochain démarrage de la VM (${r.reason}).`, type: 'warn' }
-    : `Carte réseau ajoutée (${r.model}, MAC ${r.mac}).`;
+    : r.wifi ? `Carte Wi-Fi direct ajoutée (IP ${r.static.ip}).` : `Carte réseau ajoutée (${r.model}, MAC ${r.mac}).`;
 
   /** Ajouter une carte réseau à une VM (target facultatif : réseau déjà choisi, par glisser-déposer). */
   VMNet.dlg.addNic = async function (vm, target) {
     const st = VMNet.state || {};
     const running = vm.state === 'running';
+    let wantLan = false;
+    // Réseau déjà choisi (glisser-déposer) : pas d'encadré.
+    const hint = target ? null : lanHint(st, ev => { wantLan = true; ev.target.closest('.vmnet-modal').querySelector('.vmnet-x').click(); });
     const v = await VMNet.form({
       title: `Nouvelle carte réseau pour « ${vm.name} »`,
       intro: running
         ? 'La VM est allumée : la carte est branchée à chaud si la VM le permet. Sinon (machine q35 sans emplacement libre, GPU en passthrough…), elle est enregistrée et sera active au prochain démarrage de la VM.'
         : 'La carte sera active au prochain démarrage de la VM.',
       fields: [
+        hint ? { name: 'lanhint', type: 'info', value: hint } : null,
         { name: 'target', label: 'Réseau', type: 'select', value: target || '', options: nicTargets(st, '') },
+        wifiBox(st, vm) ? { name: 'wifiinfo', type: 'info', value: wifiBox(st, vm), show: v => isWifiTarget(v.target) } : null,
+        { name: 'wifi_ip', label: 'IP fixe de la VM sur le réseau local', value: (wifiDirect(st) || {}).suggest || '', placeholder: (wifiDirect(st) || {}).suggest || '192.168.1.50',
+          help: 'Une adresse libre de votre réseau, hors de la plage DHCP de la box si possible.', show: v => isWifiTarget(v.target) },
+        ...(st.bridges || []).filter(b => !b.link).map(b => ({ name: 'nocable_' + b.name.replace(/\W/g, '_'), type: 'info', value: noCableBox(st, b.id), show: v => v.target === b.id })),
         { name: 'model', label: 'Modèle de carte', type: 'select', value: 'auto', options: modelOptions(vm),
           help: 'Windows sans pilotes virtio ne verra pas une carte virtio : choisissez alors e1000.' },
         { name: 'fixed', label: 'Donner une IP fixe à cette carte (réservation DHCP)', type: 'checkbox', value: false, show: v => !!canReserveOn(st, v.target) },
         { name: 'reserve_ip', label: 'IP fixe', placeholder: 'ex. 10.10.10.20', show: v => v.fixed && !!canReserveOn(st, v.target) }
-      ],
+      ].filter(Boolean),
       change: (v, ui) => {
         const n = canReserveOn(st, v.target);
         if (n) ui.placeholder('reserve_ip', n2ip(cidr(n.subnet).net + 10));
       },
       validate: v => {
         if (!v.target) return 'Choisissez un réseau.';
+        if (isWifiTarget(v.target) && ip2n(v.wifi_ip) === null) return 'Indiquez l’IP fixe de la VM (ex. ' + ((wifiDirect(st) || {}).suggest || '192.168.1.50') + ').';
         if (v.fixed && canReserveOn(st, v.target) && ip2n(v.reserve_ip) === null) return 'Adresse IP invalide.';
         return '';
       },
       submit: 'Ajouter la carte',
-      send: v => ['link_vm', { vm: vm.name, target: v.target, model: v.model, reserve_ip: v.fixed && canReserveOn(st, v.target) ? v.reserve_ip : '' }, nicDone]
+      send: v => ['link_vm', { vm: vm.name, target: v.target, model: v.model,
+        reserve_ip: isWifiTarget(v.target) ? v.wifi_ip : (v.fixed && canReserveOn(st, v.target) ? v.reserve_ip : '') }, nicDone]
     });
+    if (v && v.wifi && v.static) await VMNet.dlg.wifiStatic(vm.name, v.static);
+    if (wantLan) {
+      // Création du réseau local via Wi-Fi, puis retour à la carte réseau avec ce réseau choisi.
+      const r = await VMNet.dlg.network(null, { mode: 'lan', name: 'reseau-local' });
+      if (r && r.name) return VMNet.dlg.addNic((VMNet.state.vms || []).find(x => x.name === vm.name) || vm, 'net:' + r.name);
+      return null;
+    }
     return v || null;
   };
 
@@ -590,10 +712,12 @@
       intro: `« ${vm.name} » : la carte passe de « ${from} » au réseau choisi. Elle garde son adresse MAC et son modèle.` +
         (running ? ' La VM est allumée : le changement est fait à chaud si possible, sinon au prochain démarrage.' : ''),
       fields: [
-        { name: 'target', label: 'Nouveau réseau', type: 'select', value: '', options: nicTargets(st, iface.target) },
+        lanHint(st, null) ? { name: 'lanhint', type: 'info', value: h('p', { class: 'vmnet-muted vmnet-small' }, 'Pour une IP sur votre réseau local alors qu’Unraid est en Wi-Fi : créez d’abord un réseau « Réseau local (Wi-Fi) » (bouton « + Réseau »).') } : null,
+        { name: 'target', label: 'Nouveau réseau', type: 'select', value: '', options: nicTargets(st, iface.target, true) },
+        ...(st.bridges || []).filter(b => !b.link).map(b => ({ name: 'nocable_' + b.name.replace(/\W/g, '_'), type: 'info', value: noCableBox(st, b.id), show: v => v.target === b.id })),
         { name: 'fixed', label: 'Donner une IP fixe à cette carte dans le nouveau réseau', type: 'checkbox', value: false, show: v => !!canReserveOn(st, v.target) },
         { name: 'reserve_ip', label: 'IP fixe', placeholder: 'ex. 10.10.10.20', show: v => v.fixed && !!canReserveOn(st, v.target) }
-      ],
+      ].filter(Boolean),
       change: (v, ui) => {
         const n = canReserveOn(st, v.target);
         if (n) ui.placeholder('reserve_ip', n2ip(cidr(n.subnet).net + 10));

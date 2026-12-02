@@ -16,7 +16,7 @@ Il ajoute un menu **Réseaux VM** avec trois onglets :
 
 | Fonction | Détail |
 |---|---|
-| Réseaux virtuels | Quatre types : **NAT** (accès Internet via Unraid), **Isolé** (les VM se voient entre elles et voient Unraid, sans Internet), **Routé** (pas de NAT, joignable depuis le LAN si votre box connaît la route) et **Niveau 2** (un simple switch, sans adresse côté Unraid). |
+| Réseaux virtuels | Cinq types : **NAT** (accès Internet via Unraid), **Isolé** (les VM se voient entre elles et voient Unraid, sans Internet), **Routé** (pas de NAT, joignable depuis le LAN si votre box connaît la route), **Niveau 2** (un simple switch, sans adresse côté Unraid) et **Réseau local (Wi-Fi)** (les VM ont leur propre IP sur votre réseau local alors qu'Unraid est en Wi-Fi). |
 | DHCP | Plage DHCP réglable pour chaque réseau. Les baux en cours sont affichés. |
 | IP fixes par MAC | Réservations DHCP. Un bouton « Rendre fixe » transforme un bail en cours en réservation. Quand vous reliez une VM, vous pouvez lui donner une IP fixe tout de suite. |
 | DNS interne | Domaine local (ex. `lab.lan`) et entrées DNS manuelles. Les machines en DHCP sont enregistrées automatiquement avec leur nom, et les conteneurs reliés reçoivent une entrée à leur nom. |
@@ -54,19 +54,60 @@ Le menu **Réseaux VM** apparaît dans la barre du haut. Les mises à jour sont 
 
 Le fichier `.plg` contient tout le plugin : il n'y a rien d'autre à télécharger. Seul le routeur virtuel a besoin d'Internet, la première fois, pour récupérer l'image Alpine.
 
+## Une IP sur le réseau local pour les VM
+
+**Avec un câble.** Branchez un câble réseau sur le NUC et reliez la VM à **br0**. Elle reçoit une IP de la box, comme n'importe quel appareil, et la découverte automatique (mDNS, Steam Remote Play…) fonctionne.
+
+**En Wi-Fi.** Un pont ne passe pas par le Wi-Fi : la borne n'accepte qu'une adresse matérielle par appareil, donc br0 ne marche pas. Le plugin propose deux solutions.
+
+### Wi-Fi direct (une VM à la fois)
+
+C'est le `wlan0` de la liste « Source réseau » du formulaire VM d'Unraid (7.1 et plus) : la VM partage le Wi-Fi d'Unraid (interface `shim-wlan0`, même adresse MAC que le Wi-Fi).
+
+1. **+ Carte réseau** sur la VM → Réseau **wlan0 — Wi-Fi direct**, ou dans la Topologie, glissez le **+** de la VM sur **LAN / Internet**.
+2. Donnez-lui une **IP fixe** de votre réseau (le plugin en propose une libre, ex. `192.168.3.50`), hors de la plage DHCP de la box si possible.
+3. Le plugin affiche ensuite les réglages à faire **dans la VM** : IP, masque, passerelle, DNS (la box ne lui donnera pas d'adresse).
+
+Règles, les mêmes que dans Unraid :
+
+- **Une seule VM allumée à la fois** en Wi-Fi direct. Si une autre est déjà allumée, la carte est ajoutée pour le prochain démarrage.
+- Le plugin déclare l'IP de la VM sur Unraid (`ip addr add <IP>/32 dev shim-wlan0`, l'étape qu'Unraid laisse à faire à la main) et la remet après une reconnexion du Wi-Fi ou un redémarrage.
+- Une carte Wi-Fi direct ajoutée depuis le formulaire d'Unraid apparaît avec « IP à indiquer » : cliquez dessus pour donner son IP au plugin.
+
+### Réseau local (Wi-Fi) (plusieurs VM)
+
+Le type **Réseau local (Wi-Fi)** donne à plusieurs VM une vraie IP de votre réseau, par DHCP :
+
+1. **+ Réseau local (Wi-Fi)**, ou « Créer le réseau local via Wi-Fi » dans la fenêtre **+ Carte réseau** d'une VM. Le plugin propose une petite plage libre de votre réseau, par exemple `192.168.3.192/27` : il évite l'adresse d'Unraid et celle de la box.
+2. **Excluez cette plage du DHCP de votre box.** Si la box distribue `192.168.3.2` à `192.168.3.150`, vous êtes tranquille ; sinon, réduisez sa plage. Sans ça, deux appareils pourraient recevoir la même adresse.
+3. Ajoutez une carte sur ce réseau à la VM. Elle reçoit une IP de la plage (par DHCP, ou une IP fixe) et votre Mac, votre téléphone et la box la joignent directement, par exemple `192.168.3.200`.
+
+Comment ça marche :
+
+- Unraid route la plage vers un pont virtuel. C'est un réseau libvirt « routé », limité à l'interface Wi-Fi.
+- Unraid répond sur le Wi-Fi aux requêtes ARP pour ces adresses (*proxy ARP*). Pour la borne, tout le trafic vient de la seule adresse matérielle d'Unraid.
+- Une tâche planifiée remet ces réponses toutes les 2 minutes, au cas où le Wi-Fi se reconnecte.
+
+Limites :
+
+- La diffusion ne traverse pas (découverte automatique, mDNS, « auto » de Steam Remote Play, Chromecast…). Ajoutez la machine par son IP.
+- Les VM reçoivent leur adresse du plugin, pas de la box, donc la box ne les affiche pas dans sa liste DHCP.
+- IPv4 seulement.
+
 ## Premiers pas (Unraid en Wi-Fi)
 
-Tant qu'Unraid est connecté en Wi-Fi, `br0` n'a pas de câble : les VM ne peuvent pas l'utiliser pour joindre votre box. Le plugin le signale. La solution est un réseau **NAT** :
+Tant qu'Unraid est connecté en Wi-Fi, `br0` n'a pas de câble : les VM ne peuvent pas l'utiliser pour joindre votre box. Le plugin le signale. Pour que la VM ait sa propre IP sur votre réseau local, utilisez un **Réseau local (Wi-Fi)** (section précédente). Pour Internet seulement, un réseau **NAT** suffit :
 
 1. **+ Réseau** → Type « NAT », sous-réseau proposé (ex. `10.10.10.0/24`), domaine `lab.lan` → **Créer**.
 2. Dans **Topologie**, glissez le **+** de la VM vers ce réseau. Cochez « IP fixe » si vous voulez une adresse stable.
 3. Redémarrez la VM (ou attendez le renouvellement DHCP) : elle obtient une adresse du réseau et sort sur Internet par Unraid.
 4. Pour qu'un conteneur (ex. Jellyfin) parle directement à la VM, glissez son **+** vers le même réseau. Il reçoit une IP dans la fin du sous-réseau (ex. `10.10.10.224`). La VM le joint alors par son nom : `jellyfin.lab.lan`.
 
-Depuis votre Mac, les VM d'un réseau NAT ne sont pas joignables directement. Passez par Unraid (VNC dans l'interface) ou utilisez un réseau « Routé » avec une route sur votre box.
+Depuis votre Mac, les VM d'un réseau NAT ne sont pas joignables directement : utilisez un **Réseau local (Wi-Fi)**, un frontend, ou un réseau « Routé » avec une route sur votre box.
 
 ## Cartes réseau des VM
 
+- **Choix du réseau** : comme dans le formulaire d'Unraid, tous les ponts sont proposés. Ce sont les réseaux du plugin avec leur pont (`lab (virbr1)`…), `br0` et ses VLAN (même sans câble, avec un avertissement), et `wlan0` en Wi-Fi direct.
 - **Ajouter une carte** : bouton **+ Carte réseau** d'une VM, ou glisser le **+** de la VM sur un réseau dans la Topologie. La carte prend par défaut le même modèle que les autres cartes de la VM (`virtio-net` pour une VM créée par Unraid). Choisissez `e1000` pour un Windows sans pilotes virtio.
 - **Changer de réseau** : chaque carte a un bouton « changer de réseau ». Elle garde son adresse MAC et son modèle, et ses anciennes réservations DHCP sont retirées.
 - **VM allumée** : le changement est fait à chaud quand la VM le permet. Les machines q35 n'ont souvent plus d'emplacement PCIe libre, surtout avec un GPU en passthrough. Dans ce cas, le changement est enregistré dans la configuration de la VM et appliqué à son prochain démarrage. Il apparaît en attendant avec la mention « au prochain démarrage », et en pointillés dans la Topologie.
@@ -163,6 +204,8 @@ Les routeurs et le proxy sont supprimés. Les réseaux libvirt et la configurati
 | Pour… | Commande (terminal Unraid) |
 |---|---|
 | Voir les réseaux libvirt | `virsh net-list --all` puis `virsh net-dumpxml <nom>` |
+| Voir les adresses annoncées sur le Wi-Fi (réseau local via Wi-Fi) | `ip neigh show proxy dev wlan0` |
+| Voir les IP des VM en Wi-Fi direct | `ip -4 addr show dev shim-wlan0` |
 | Voir les réseaux Docker du plugin | `docker network ls --filter label=vmnetworks.net` |
 | Lire le journal du plugin | `grep vmnetworks /var/log/syslog` |
 | Lire le journal d'un routeur | `docker logs vmnet-router-r1` |

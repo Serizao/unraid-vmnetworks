@@ -166,6 +166,8 @@ def virsh(args, st):
         print("-------------------------------------------------------")
         for i, itf in enumerate(vm["ifaces"] if "--inactive" in args else live_of(vm)):
             tap = f"vnet{i}" if vm["state"] == "running" else "-"
+            if itf["type"] == "ethernet":      # Wi-Fi direct : la cible (shim-wlan0) est fixée dans le XML
+                tap = itf["target"]
             print(f" {tap}       {itf['type']}   {itf['source']}    {itf['model']}   {itf['mac']}")
         print()
     elif cmd == "domifaddr":
@@ -192,11 +194,32 @@ def virsh(args, st):
         vm["ifaces"].append(new)
         save(st)
         print("Interface attached successfully")
+    elif cmd == "attach-device":
+        vm = vms.get(args[1]) or die("domain not found")
+        if "--live" in args and vm["state"] != "running":
+            die("domain is not running")
+        if "--live" in args and vm.get("no_hotplug"):
+            die("Failed to attach device\nerror: internal error: No more available PCI slots")
+        el = ET.parse(args[2]).getroot()
+        if el.tag != "interface" or el.get("type") != "ethernet":
+            die("mock: attach-device ne gère que les cartes ethernet")
+        new = {"type": "ethernet", "source": "-", "target": el.find("target").get("dev"),
+               "model": el.find("model").get("type"), "mac": el.find("mac").get("address"), "ip": ""}
+        if "--live" in args:
+            if "live_ifaces" in vm:
+                vm["live_ifaces"].append(dict(new))
+        else:
+            snapshot_live(vm)
+        vm["ifaces"].append(new)
+        save(st)
+        print("Device attached successfully")
     elif cmd == "dumpxml":
         vm = vms.get(args[-1]) or die("domain not found")
         out = ["<domain type='kvm'>", "  <name>%s</name>" % args[-1], "  <devices>"]
         for i, itf in enumerate(vm["ifaces"]):
             src = "<source network='%s'/>" % itf["source"] if itf["type"] == "network" else "<source bridge='%s'/>" % itf["source"]
+            if itf["type"] == "ethernet":
+                src = "<target dev='%s' managed='no'/>" % itf["target"]
             out.append("    <interface type='%s'>\n      <mac address='%s'/>\n      %s\n      <model type='%s'/>\n"
                        "      <address type='pci' domain='0x0000' bus='0x0%d' slot='0x00' function='0x0'/>\n    </interface>" % (itf["type"], itf["mac"], src, itf["model"], i + 1))
         out += ["  </devices>", "</domain>"]
@@ -223,6 +246,10 @@ def virsh(args, st):
     elif cmd == "detach-interface":
         vm = vms.get(opt(args, "--domain")) or die("domain not found")
         mac = opt(args, "--mac")
+        typ = opt(args, "--type")
+        for i in vm["ifaces"] + live_of(vm):
+            if i["mac"] == mac and i["type"] != typ:   # virsh exige le bon type de carte
+                die("No interface found whose type is %s and MAC address is %s" % (typ, mac))
         if "--live" in args:
             if mac not in [i["mac"] for i in live_of(vm)]:
                 die("No interface found whose type is bridge and MAC address is " + mac)
@@ -414,6 +441,47 @@ def docker(args, st):
 # ------------------------------------------------------------------ ip
 
 def ipcmd(args, st):
+    pn = st.setdefault("proxy_neigh", [])
+    if args[:2] == ["-force", "-batch"]:
+        for line in open(args[2]).read().splitlines():
+            f = line.split()
+            if len(f) == 6 and f[0] == "neigh" and f[2] == "proxy":
+                key = f[3] + " " + f[5]
+                if f[1] in ("add", "replace") and key not in pn:
+                    pn.append(key)
+                elif f[1] == "del" and key in pn:
+                    pn.remove(key)
+        save(st)
+        return
+    if args[:4] == ["-4", "neigh", "show", "proxy"]:
+        dev = args[-1]
+        for key in pn:
+            ip, d = key.split()
+            if d == dev:
+                print("%s dev %s  proxy" % (ip, d))
+        return
+    addrs = st.get("addrs") or {}   # PHP json_encode : un tableau vide devient []
+    st["addrs"] = addrs
+    if args[:2] == ["addr", "add"] or args[:2] == ["addr", "del"]:
+        a, dev = args[2], args[4]
+        if not os.path.isdir(os.path.join(os.environ.get("VMNET_SYS_NET", "/sys/class/net"), dev)):
+            die("Cannot find device \"%s\"" % dev, 1)
+        lst = addrs.setdefault(dev, [])
+        if args[1] == "add":
+            if a in lst:
+                die("RTNETLINK answers: File exists", 2)
+            lst.append(a)
+        else:
+            if a not in lst:
+                die("RTNETLINK answers: Cannot assign requested address", 2)
+            lst.remove(a)
+        save(st)
+        return
+    if args[:4] == ["-o", "-4", "addr", "show"] and "dev" in args:
+        dev = args[args.index("dev") + 1]
+        for a in addrs.get(dev, []):
+            print(f"30: {dev}    inet {a} scope global {dev}\\       valid_lft forever preferred_lft forever")
+        return
     if args[:4] == ["-o", "-4", "addr", "show"]:
         lines = [(1, "lo", "127.0.0.1/8"), (3, "wlan0", "192.168.3.242/24"), (5, "br0", "169.254.7.254/16"), (8, "docker0", "172.17.0.1/16")]
         idx = 20

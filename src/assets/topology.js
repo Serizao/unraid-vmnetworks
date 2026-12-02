@@ -61,8 +61,8 @@
     const upId = upBridge ? upBridge.id : 'uplink';
 
     (st.networks || []).forEach(n => {
-      if ((n.mode === 'nat' || n.mode === 'route') && nodes.has(upId))
-        edges.push({ id: 'e:up:' + n.id, from: n.id, to: upId, kind: 'uplink', label: n.mode === 'nat' ? 'NAT' : 'routé' });
+      if ((n.mode === 'nat' || n.mode === 'route' || n.mode === 'lan') && nodes.has(upId))
+        edges.push({ id: 'e:up:' + n.id, from: n.id, to: upId, kind: 'uplink', label: n.mode === 'nat' ? 'NAT' : n.mode === 'lan' ? 'réseau local' : 'routé' });
     });
     (st.routers || []).forEach(r => {
       if (r.nat && r.links.length && nodes.has(upId)) edges.push({ id: 'e:up:' + r.id, from: r.id, to: upId, kind: 'uplink', label: 'NAT' });
@@ -71,8 +71,11 @@
       });
     });
     (st.vms || []).forEach(vm => vm.ifaces.forEach(i => {
-      if (i.target && nodes.has(i.target))
-        edges.push({ id: 'e:vm:' + vm.id + '>' + i.mac, from: vm.id, to: i.target, kind: 'vm', label: i.ip || (i.pending === 'add' ? 'au redémarrage' : ''),
+      // Wi-Fi direct : la VM est reliée à la sortie Wi-Fi d'Unraid.
+      const to = i.target && i.target.startsWith('wifi:') ? 'uplink' : i.target;
+      if (to && nodes.has(to))
+        edges.push({ id: 'e:vm:' + vm.id + '>' + i.mac, from: vm.id, to, kind: 'vm',
+                     label: (i.ip || (i.pending === 'add' ? 'au redémarrage' : (to === 'uplink' ? 'IP à indiquer' : ''))) + (to === 'uplink' ? ' · Wi-Fi direct' : ''),
                      off: vm.state !== 'running', pending: !!i.pending, data: { vm, iface: i } });
         // Carte qui changera de réseau au prochain démarrage : lien en pointillés vers le futur réseau.
         if (i.pending === 'move' && i.next_target && nodes.has(i.next_target) && i.next_target !== i.target)
@@ -342,6 +345,8 @@
     if (tgt.kind === 'px') return src.kind === 'vm' || src.kind === 'ct';
     if (tgt.kind === 'net') return true;
     if (tgt.kind === 'br') return src.kind !== 'rt';
+    // Wi-Fi direct : une VM vers la sortie Wi-Fi (comme « wlan0 » dans le formulaire d'Unraid).
+    if (tgt.kind === 'uplink') { const w = (lastState && lastState.uplink || {}).wifi_direct; return src.kind === 'vm' && !!(w && w.available); }
     return false;
   }
 
@@ -449,7 +454,9 @@
     const st = lastState;
     const opts = [h('option', { value: '' }, 'Relier à…')];
     (st.networks || []).filter(n => n.active && canLink(src, { kind: 'net', id: n.id })).forEach(n => opts.push(h('option', { value: n.id }, n.name)));
-    if (src.kind !== 'rt') (st.bridges || []).forEach(b => opts.push(h('option', { value: b.id }, V.targetLabel(b.id))));
+    if (src.kind !== 'rt') (st.bridges || []).forEach(b => opts.push(h('option', { value: b.id }, V.targetLabel(b.id) + (b.link ? '' : ' (sans câble)'))));
+    const w = (st.uplink || {}).wifi_direct;
+    if (src.kind === 'vm' && w && w.available) opts.push(h('option', { value: 'wifi:' + w.dev }, w.dev + ' (Wi-Fi direct)'));
     const sel = h('select', { class: 'vmnet-select-sm', onchange: () => { if (sel.value) { V.dlg.link(src.id, sel.value); sel.value = ''; } } }, opts);
     return h('div', { class: 'vmnet-pick' }, sel);
   }
@@ -497,12 +504,12 @@
           h('li', null, 'Déplacez les éléments à la souris : la disposition est mémorisée.')),
         h('h4', { class: 'vmnet-h4' }, 'Légende'),
         h('div', { class: 'vmnet-legend' },
-          ['nat', 'isolated', 'route', 'l2'].map(m => h('div', null, h('span', { class: 'vmnet-chip vn-chip-' + m }), V.modeLabel(m))),
+          ['nat', 'isolated', 'route', 'l2', 'lan'].map(m => h('div', null, h('span', { class: 'vmnet-chip vn-chip-' + m }), V.modeLabel(m))),
           h('div', null, h('span', { class: 'vmnet-chip vn-chip-br' }), 'Pont / VLAN Unraid'),
           h('div', null, h('span', { class: 'vmnet-line-sample vn-ls-ct' }), 'Lien conteneur'),
           h('div', null, h('span', { class: 'vmnet-line-sample vn-ls-rt' }), 'Lien routeur'),
           h('div', null, h('span', { class: 'vmnet-line-sample vn-ls-px' }), 'Frontend (proxy)')),
-        st.uplink && st.uplink.wifi ? h('p', { class: 'vmnet-warn-box' }, 'Unraid est connecté en Wi-Fi : les VM ne peuvent pas utiliser br0. Utilisez un réseau NAT, ou branchez un câble Ethernet.') : null
+        st.uplink && st.uplink.wifi ? h('p', { class: 'vmnet-warn-box' }, 'Unraid est connecté en Wi-Fi : br0 n’a pas de câble. Pour qu’une VM ait sa propre IP sur votre réseau local : « Wi-Fi direct » (une VM à la fois, IP fixe ; reliez la VM à « LAN / Internet ») ou un réseau « Réseau local (Wi-Fi) » (plusieurs VM, DHCP). Pour Internet seulement, un réseau NAT suffit.') : null
       );
       return;
     }
@@ -513,11 +520,13 @@
       if (e.kind === 'vm') {
         const { vm, iface } = e.data;
         const n = netOf(iface.target);
-        parts.push(kv('VM', vm.name), kv('Réseau', V.targetLabel(iface.target)), kv('MAC', iface.mac), kv('IP', iface.ip || '—'), kv('Modèle', iface.model),
-          iface.pending ? h('p', { class: 'vmnet-warn-box' }, 'En attente : ' + V.pendingText(iface) + '. La VM est allumée et ne permet pas ce changement à chaud : redémarrez-la pour l’appliquer.') : null,
+        const wifi = (iface.target || '').startsWith('wifi:');
+        parts.push(kv('VM', vm.name), kv('Réseau', V.targetLabel(iface.target)), kv('MAC', iface.mac), kv('IP', iface.ip || (wifi ? 'à indiquer' : '—')), kv('Modèle', iface.model),
+          iface.pending ? h('p', { class: 'vmnet-warn-box' }, 'En attente : ' + V.pendingText(iface) + (wifi ? ' (le Wi-Fi direct ne sert qu’une VM allumée à la fois, ou la VM ne permet pas l’ajout à chaud).' : '. La VM est allumée et ne permet pas ce changement à chaud : redémarrez-la pour l’appliquer.')) : null,
+          wifi ? h('p', { class: 'vmnet-muted vmnet-small' }, 'Wi-Fi direct : IP fixe réglée dans la VM, une seule VM allumée à la fois.') : null,
           iface.pending === 'remove' ? null : h('div', { class: 'vmnet-actions' },
             n && n.services_by !== 'none' && !n.dhcp.hosts.some(r => r.mac === iface.mac) ? btn('Donner une IP fixe', () => V.dlg.addReservation(n, iface.mac, vm.name.toLowerCase().replace(/[^a-z0-9-]+/g, '-'))) : null,
-            btn('Changer de réseau', () => V.dlg.moveNic(vm, iface)),
+            wifi ? btn(iface.ip ? 'Changer l’IP' : 'Indiquer son IP', () => V.dlg.wifiIp(vm, iface), iface.ip ? '' : 'vmnet-primary') : btn('Changer de réseau', () => V.dlg.moveNic(vm, iface)),
             btn('Retirer la carte', () => V.act.unlinkVm(vm, iface), 'vmnet-danger')));
       } else if (e.kind === 'ct') {
         const { ct, link } = e.data;
@@ -576,12 +585,13 @@
       parts.push(h('h4', { class: 'vmnet-h4' }, o.name), kv('État', o.state === 'running' ? 'allumée' : o.state));
       o.ifaces.forEach(i => {
         const net = netOf(i.target);
+        const wifi = (i.target || '').startsWith('wifi:');
         parts.push(h('div', { class: 'vmnet-card' },
-          kv('Réseau', V.targetLabel(i.target || i.source)), kv('MAC', i.mac), kv('Modèle', i.model && i.model !== '-' ? i.model : '—'), kv('IP', i.ip || '—'),
-          i.pending ? h('p', { class: 'vmnet-warn-box' }, 'En attente : ' + V.pendingText(i) + ' (la VM est allumée et ne permet pas ce changement à chaud).') : null,
+          kv('Réseau', V.targetLabel(i.target || i.source)), kv('MAC', i.mac), kv('Modèle', i.model && i.model !== '-' ? i.model : '—'), kv('IP', i.ip || (wifi ? 'à indiquer' : '—')),
+          i.pending ? h('p', { class: 'vmnet-warn-box' }, 'En attente : ' + V.pendingText(i) + (wifi ? ' (le Wi-Fi direct ne sert qu’une VM allumée à la fois, ou la VM ne permet pas l’ajout à chaud).' : ' (la VM est allumée et ne permet pas ce changement à chaud).')) : null,
           i.pending === 'remove' ? null : h('div', { class: 'vmnet-actions' },
             net && net.services_by !== 'none' && !net.dhcp.hosts.some(r => r.mac === i.mac) ? btn('IP fixe', () => V.dlg.addReservation(net, i.mac, o.name.toLowerCase().replace(/[^a-z0-9-]+/g, '-'))) : null,
-            btn('Changer de réseau', () => V.dlg.moveNic(o, i)),
+            wifi ? btn(i.ip ? 'Changer l’IP' : 'Indiquer son IP', () => V.dlg.wifiIp(o, i), i.ip ? '' : 'vmnet-primary') : btn('Changer de réseau', () => V.dlg.moveNic(o, i)),
             btn('Retirer', () => V.act.unlinkVm(o, i), 'vmnet-danger-text'))));
       });
       if (!o.ifaces.length) parts.push(h('p', { class: 'vmnet-muted' }, 'Aucune carte réseau.'));
@@ -613,7 +623,11 @@
         h('p', { class: 'vmnet-muted' }, 'Pont géré par Unraid (Réglages → Paramètres réseau). Les VM reliées ici sont directement sur votre réseau local' + (o.vlan !== null ? ' dans le VLAN ' + o.vlan : '') + '.'));
     } else if (n.kind === 'uplink') {
       parts.push(h('h4', { class: 'vmnet-h4' }, 'Sortie vers le LAN / Internet'), kv('Interface', o.dev + (o.wifi ? ' (Wi-Fi)' : '')), kv('Adresse', o.ip || '—'), kv('Passerelle', o.gw || '—'),
-        o.wifi ? h('p', { class: 'vmnet-warn-box' }, 'Connexion Wi-Fi : un pont ne peut pas passer par le Wi-Fi. Les réseaux NAT fonctionnent, br0 non.') : null);
+        o.wifi ? h('p', { class: 'vmnet-warn-box' }, 'Connexion Wi-Fi : br0 (port Ethernet) n’a pas de câble. Pour donner à une VM sa propre IP sur votre réseau local : « Wi-Fi direct » (comme wlan0 dans Unraid : une VM à la fois, IP fixe) ou un réseau « Réseau local (Wi-Fi) » (plusieurs VM, DHCP) ; les réseaux NAT donnent Internet.') : null,
+        o.wifi_direct ? kv('Wi-Fi direct', o.wifi_direct.available ? (Object.keys(o.wifi_direct.vms || {}).map(k => k + ' (' + o.wifi_direct.vms[k].ip + ')').join(', ') || 'disponible, aucune VM') : 'indisponible : ' + o.wifi_direct.reason) : null,
+        o.wifi_direct && o.wifi_direct.available ? h('p', { class: 'vmnet-muted vmnet-small' }, 'Glissez une VM sur ce bloc (ou « + Carte réseau » → ' + o.wifi_direct.dev + ') pour la brancher en Wi-Fi direct.') : null,
+        o.wifi && o.lan_suggest && !(lastState.networks || []).some(n => n.mode === 'lan')
+          ? h('div', { class: 'vmnet-actions' }, btn('+ Réseau local (Wi-Fi)', () => V.dlg.network(null, { mode: 'lan', name: 'reseau-local' }), 'vmnet-primary')) : null);
     }
     panel.replaceChildren(...parts.filter(Boolean));
   }

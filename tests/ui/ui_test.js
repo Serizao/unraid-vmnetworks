@@ -281,11 +281,74 @@ const ok = (c, what) => { console.log((c ? '  ok   ' : '  FAIL ') + what); if (!
   }, { timeout: 8000 }).then(() => true, () => false), 'Windows 11 (éteinte) : carte déplacée de br0 vers iso');
   await page.screenshot({ path: OUT + '/17-cartes-vm.png', fullPage: true });
 
+  // Réseau local via Wi-Fi : proposé depuis « + Carte réseau », créé, puis carte ajoutée dessus
+  await vmRowClick('Windows 11', '+ Carte réseau');
+  await page.waitForSelector('.vmnet-modal select[name="target"]');
+  const opts = await page.$$eval('.vmnet-modal select[name="target"] option', os => os.map(o => ({ v: o.value, t: o.textContent, d: o.disabled })));
+  const br0 = opts.find(o => o.v === 'br:br0');
+  ok(br0 && !br0.d && /pas de câble/.test(br0.t), 'br0 proposé (sans câble, choisissable) : « ' + (br0 || {}).t + ' »');
+  const wl = opts.find(o => o.v === 'wifi:wlan0');
+  ok(wl && !wl.d && /Wi-Fi direct/.test(wl.t), 'wlan0 proposé (Wi-Fi direct) : « ' + (wl || {}).t + ' »');
+  const lab = opts.find(o => o.v === 'net:lab');
+  ok(lab && /^lab \(virbr\d+\)/.test(lab.t), 'nom du pont libvirt affiché : « ' + (lab || {}).t + ' »');
+  await page.select('.vmnet-modal select[name="target"]', 'br:br0');
+  ok(await page.$$eval('.vmnet-modal .vmnet-warn-box', bs => bs.some(b => b.offsetParent && /pas de câble branché/.test(b.textContent))), 'br0 choisi : avertissement « pas de câble »');
+  await page.select('.vmnet-modal select[name="target"]', '');
+  ok(/Créer le réseau local via Wi-Fi/.test(await page.$eval('.vmnet-modal', e => e.innerText)), 'explication + bouton « Créer le réseau local via Wi-Fi »');
+  await page.screenshot({ path: OUT + '/18-carte-reseau-wifi.png' });
+  await clickModalBtn('Créer le réseau local via Wi-Fi');
+  await page.waitForFunction(() => document.querySelector('.vmnet-modal select[name="mode"]')?.value === 'lan', { timeout: 3000 });
+  const nf = await page.evaluate(() => ({ name: document.querySelector('.vmnet-modal input[name="name"]').value, subnet: document.querySelector('.vmnet-modal input[name="subnet"]').value,
+    info: document.querySelector('.vmnet-modal .vmnet-info-box')?.innerText || '' }));
+  ok(nf.subnet === '192.168.3.192/27' && nf.name === 'reseau-local', `réseau proposé : ${nf.name} ${nf.subnet}`);
+  ok(/192\.168\.3\.193 à 192\.168\.3\.222/.test(nf.info) && /box ne distribue pas/.test(nf.info), 'avertissement : plage à exclure du DHCP de la box');
+  await page.screenshot({ path: OUT + '/19-reseau-local-wifi.png' });
+  await page.click('.vmnet-modal .vmnet-primary');
+  await page.waitForFunction(() => document.querySelector('.vmnet-modal select[name="target"]')?.value === 'net:reseau-local', { timeout: 10000 });
+  ok(true, 'réseau créé, retour à la carte réseau avec « reseau-local » choisi');
+  await page.click('.vmnet-modal .vmnet-primary');
+  await page.waitForSelector('.vmnet-modal', { hidden: true, timeout: 8000 });
+  ok(await page.waitForFunction(() => {
+    const row = [...document.querySelectorAll('#vmnet-manage tr')].find(tr => tr.querySelector('td strong')?.textContent === 'Windows 11');
+    return row && /reseau-local/.test(row.innerText);
+  }, { timeout: 8000 }).then(() => true, () => false), 'Windows 11 a une carte sur le réseau local');
+  ok(/Réseau local \(Wi-Fi\)/.test(await page.$eval('#vmnet-manage', e => e.innerText)), 'type « Réseau local (Wi-Fi) » affiché');
+
+  // Wi-Fi direct (wlan0, comme le formulaire VM d'Unraid) : IP fixe, puis réglages à faire dans la VM
+  await vmRowClick('Windows 11', '+ Carte réseau');
+  await page.waitForSelector('.vmnet-modal select[name="target"]');
+  await page.select('.vmnet-modal select[name="target"]', 'wifi:wlan0');
+  const wf = await page.evaluate(() => ({ ip: document.querySelector('.vmnet-modal input[name="wifi_ip"]').value,
+    visible: !!document.querySelector('.vmnet-modal input[name="wifi_ip"]').offsetParent,
+    fixed: !!document.querySelector('.vmnet-modal input[name="fixed"]')?.offsetParent,
+    info: [...document.querySelectorAll('.vmnet-modal .vmnet-info-box')].filter(b => b.offsetParent).map(b => b.innerText).join(' ') }));
+  ok(wf.visible && wf.ip === '192.168.3.50' && !wf.fixed, 'champ « IP fixe » proposé : ' + wf.ip);
+  ok(/une seule VM allumée/.test(wf.info) && /192\.168\.3\.0\/24/.test(wf.info), 'explication du Wi-Fi direct');
+  await page.screenshot({ path: OUT + '/20-wifi-direct.png' });
+  await page.click('.vmnet-modal .vmnet-primary');
+  await page.waitForFunction(() => /Réglages réseau à faire/.test(document.querySelector('.vmnet-modal-head')?.textContent || ''), { timeout: 8000 });
+  const sm = await page.$eval('.vmnet-modal', e => e.innerText);
+  ok(/192\.168\.3\.50/.test(sm) && /255\.255\.255\.0/.test(sm) && /192\.168\.3\.1\b/.test(sm) && /nmcli/.test(sm), 'réglages à faire dans la VM affichés');
+  await page.screenshot({ path: OUT + '/21-wifi-direct-reglages.png' });
+  await clickModalBtn('Fermer');
+  await page.waitForSelector('.vmnet-modal', { hidden: true, timeout: 3000 });
+  ok(await page.waitForFunction(() => {
+    const row = [...document.querySelectorAll('#vmnet-manage tr')].find(tr => tr.querySelector('td strong')?.textContent === 'Windows 11');
+    return row && /wlan0 \(Wi-Fi direct\)[^\n]*192\.168\.3\.50/.test(row.innerText) && /changer l’IP/.test(row.innerText);
+  }, { timeout: 8000 }).then(() => true, () => false), 'Windows 11 : carte « wlan0 (Wi-Fi direct) », IP 192.168.3.50');
+  await page.screenshot({ path: OUT + '/22-gestion-wifi-direct.png', fullPage: true });
+
   // Retour à la topologie (onglet masqué puis réaffiché)
   await page.click('#t1');
   await sleep(400);
   const w = await page.$eval('#vmnet-topology svg', e => e.getBoundingClientRect().width);
   ok(w > 600, 'topologie redessinée après changement d’onglet (' + Math.round(w) + ' px)');
+  const wedge = await page.evaluate(() => {
+    const g = [...document.querySelectorAll('#vmnet-topology [data-edge]')].find(e => e.dataset.edge.startsWith('e:vm:vm:Windows 11>a4:c3:f0'));
+    return g ? g.textContent : null;
+  });
+  ok(wedge !== null && /Wi-Fi direct/.test(wedge), 'topologie : lien Windows 11 → LAN / Internet « ' + wedge + ' »');
+  await page.screenshot({ path: OUT + '/23-topologie-wifi-direct.png' });
 
   // Thème sombre
   await page.goto(BASE + '?dark=1', { waitUntil: 'networkidle0' });

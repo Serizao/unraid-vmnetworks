@@ -23,6 +23,8 @@ FILES = [
     ("include/page.php", "include/page.php"),
     ("include/proxy.php", "include/proxy.php"),
     ("include/ports.php", "include/ports.php"),
+    ("include/lan.php", "include/lan.php"),
+    ("include/wifi.php", "include/wifi.php"),
     ("scripts/apply.php", "scripts/apply.php"),
     ("scripts/refresh.php", "scripts/refresh.php"),
     ("scripts/recreate.php", "scripts/recreate.php"),
@@ -73,6 +75,15 @@ def main() -> None:
 - Ponts et VLAN d'Unraid, liens VM et conteneurs Docker
 - Routeur virtuel (DHCP, DNS, NAT, routage entre réseaux)
 - Vue graphique avec glisser-relier
+
+###2026.12.01.2
+- Ajout de carte réseau : tous les ponts sont proposés, comme dans Unraid, y compris wlan0 en « Wi-Fi direct » (IP fixe, une VM allumée à la fois, IP déclarée automatiquement sur shim-wlan0)
+- br0 sans câble choisissable (avec un avertissement) ; nom du pont affiché pour les réseaux libvirt
+- Topologie : glisser une VM sur « LAN / Internet » la branche en Wi-Fi direct
+
+###2026.12.01.1
+- Nouveau type « Réseau local (Wi-Fi) » : les VM ont leur propre IP sur le réseau local alors qu'Unraid est en Wi-Fi (plage routée + proxy ARP)
+- Ajout de carte : réseau local proposé en premier, br0 grisé quand il n'a pas de câble
 
 ###2026.12.01
 - Cartes réseau des VM : si la VM allumée ne permet pas le branchement à chaud (q35 sans emplacement libre, passthrough…), la carte est enregistrée et active au prochain démarrage au lieu d'échouer

@@ -9,7 +9,10 @@ mkdir -p "$T/bin" "$T/cfg" "$T/run" "$T/libvirt" "$T/sys" "$T/proc"
 for c in virsh docker ip; do ln -s "$HERE/mock.py" "$T/bin/$c"; done
 # Interfaces de l'hôte : Wi-Fi en sortie, br0 sans câble (APIPA), docker0, virbr0, et un VLAN br0.20
 for i in lo wlan0 br0 br0.20 docker0 virbr0; do mkdir -p "$T/sys/$i"; echo 1 > "$T/sys/$i/carrier"; done
-echo 0 > "$T/sys/br0/carrier"
+echo 0 > "$T/sys/br0/carrier"; echo 0 > "$T/sys/br0.20/carrier"   # pas de câble : le VLAN suit br0
+# Wi-Fi direct d'Unraid 7.1+ : shim-wlan0 (ipvtap sur wlan0, même adresse MAC)
+mkdir -p "$T/sys/shim-wlan0" && echo 1 > "$T/sys/shim-wlan0/carrier"
+echo "a4:c3:f0:12:34:56" > "$T/sys/wlan0/address"
 mkdir -p "$T/sys/wlan0/wireless" "$T/sys/br0/bridge" "$T/sys/br0.20/bridge" "$T/sys/docker0/bridge" "$T/sys/virbr0/bridge"
 cat > "$T/libvirt/virbr0.status" <<'EOF'
 [
@@ -17,7 +20,8 @@ cat > "$T/libvirt/virbr0.status" <<'EOF'
 ]
 EOF
 echo "jellyfin" > "$T/autostart"
-export VMNET_MOCK_STATE="$T/state.json" VMNET_PROC_NET="$T/proc"
+mkdir -p "$T/procsys/net/ipv4" && echo 0 > "$T/procsys/net/ipv4/ip_forward"
+export VMNET_MOCK_STATE="$T/state.json" VMNET_PROC_NET="$T/proc" VMNET_PROC_SYS="$T/procsys"
 python3 - "$VMNET_MOCK_STATE" <<'EOF'
 import json, sys
 default_xml = """<network><name>default</name><uuid>11111111-2222-3333-4444-555555555555</uuid><forward mode="nat"/><bridge name="virbr0" stp="on" delay="0"/><ip address="192.168.122.1" netmask="255.255.255.0"><dhcp><range start="192.168.122.2" end="192.168.122.254"/></dhcp></ip></network>"""

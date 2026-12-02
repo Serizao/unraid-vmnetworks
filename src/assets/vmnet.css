@@ -14,6 +14,7 @@
   --vn-isolated: #7a7f87;
   --vn-route: #23a45a;
   --vn-l2: #8a5cd6;
+  --vn-lan: #0f9d8a;
   --vn-br: #d9822b;
   --vn-ct: #12a3a3;
   --vn-rt: #e0592a;
@@ -64,6 +65,7 @@
 .vmnet-mode-nat { background: var(--vn-nat); }
 .vmnet-mode-route { background: var(--vn-route); }
 .vmnet-mode-l2 { background: var(--vn-l2); }
+.vmnet-mode-lan { background: var(--vn-lan); }
 .vmnet-mode-bridge, .vmnet-mode-other { background: var(--vn-br); }
 
 /* Tableaux */
@@ -111,6 +113,7 @@
 .vn-mode-isolated .vn-box { stroke: var(--vn-isolated); } .vn-mode-isolated .vn-icon { stroke: var(--vn-isolated); }
 .vn-mode-route .vn-box { stroke: var(--vn-route); } .vn-mode-route .vn-bar { fill: var(--vn-route); } .vn-mode-route .vn-icon { stroke: var(--vn-route); }
 .vn-mode-l2 .vn-box { stroke: var(--vn-l2); } .vn-mode-l2 .vn-bar { fill: var(--vn-l2); } .vn-mode-l2 .vn-icon { stroke: var(--vn-l2); }
+.vn-mode-lan .vn-box { stroke: var(--vn-lan); } .vn-mode-lan .vn-bar { fill: var(--vn-lan); } .vn-mode-lan .vn-icon { stroke: var(--vn-lan); }
 .vn-mode-bridge .vn-box, .vn-mode-other .vn-box { stroke: var(--vn-br); }
 .vn-br .vn-box { stroke: var(--vn-br); stroke-dasharray: 5 3; stroke-width: 1.6; } .vn-br .vn-icon { stroke: var(--vn-br); }
 .vn-uplink .vn-box { stroke: var(--vn-muted); stroke-width: 1.6; }
@@ -156,7 +159,7 @@
 .vmnet-legend { display: grid; grid-template-columns: 1fr 1fr; gap: 4px 10px; font-size: 12px; }
 .vmnet-chip { display: inline-block; width: 12px; height: 12px; border-radius: 3px; margin-right: 6px; vertical-align: -1px; border: 2px solid; }
 .vn-chip-nat { border-color: var(--vn-nat); } .vn-chip-isolated { border-color: var(--vn-isolated); }
-.vn-chip-route { border-color: var(--vn-route); } .vn-chip-l2 { border-color: var(--vn-l2); }
+.vn-chip-route { border-color: var(--vn-route); } .vn-chip-l2 { border-color: var(--vn-l2); } .vn-chip-lan { border-color: var(--vn-lan); }
 .vn-chip-br { border-color: var(--vn-br); border-style: dashed; }
 .vmnet-line-sample { display: inline-block; width: 22px; margin-right: 6px; vertical-align: 3px; border-top: 2px dashed var(--vn-ct); }
 .vmnet-line-sample.vn-ls-rt { border-top: 3px solid var(--vn-rt); }
@@ -217,3 +220,7 @@
 .vmnet-toast-error { border-left-color: #d63b3b; }
 .vmnet-toast-warn { border-left-color: #e39b1b; }
 .vmnet-toast.vmnet-hide { opacity: 0; transform: translateY(8px); }
+
+.vmnet-info-box { font-size: 12px; line-height: 1.5; padding: 8px 12px; border-radius: 6px; background: rgba(15, 157, 138, 0.08); border: 1px solid rgba(15, 157, 138, 0.35); }
+.vmnet-info-box p { margin: 4px 0; }
+.vmnet .vmnet-lan-btn, .vmnet-overlay .vmnet-lan-btn { border-color: var(--vn-lan); color: var(--vn-lan); }

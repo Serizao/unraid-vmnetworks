@@ -65,7 +65,7 @@ function vmn_tmpfile(string $content): string {
 /* ------------------------------------------------------------------ */
 
 function vmn_cfg_default(): array {
-  return ['version' => 1, 'layout' => [], 'networks' => [], 'docker_links' => [], 'routers' => [], 'proxy' => vmn_proxy_default(), 'unpublished' => []];
+  return ['version' => 1, 'layout' => [], 'networks' => [], 'docker_links' => [], 'routers' => [], 'proxy' => vmn_proxy_default(), 'unpublished' => [], 'wifi_vms' => []];
 }
 
 function vmn_cfg_load(): array {
@@ -74,7 +74,7 @@ function vmn_cfg_load(): array {
     $j = json_decode((string)file_get_contents(VMN_CFG_FILE), true);
     if (is_array($j)) $cfg = array_replace($cfg, $j);
   }
-  foreach (['layout', 'networks', 'docker_links', 'routers', 'proxy', 'unpublished'] as $k) {
+  foreach (['layout', 'networks', 'docker_links', 'routers', 'proxy', 'unpublished', 'wifi_vms'] as $k) {
     if (!is_array($cfg[$k] ?? null)) $cfg[$k] = [];
   }
   $cfg['proxy'] = array_replace(vmn_proxy_default(), $cfg['proxy']);
@@ -335,6 +335,8 @@ function vmn_build_net_xml(array $n): string {
   $add($net, 'name', [], $n['name']);
   if (!empty($n['uuid'])) $add($net, 'uuid', [], $n['uuid']);
   if (in_array($n['mode'], ['nat', 'route'], true)) $add($net, 'forward', ['mode' => $n['mode']]);
+  // Réseau local via Wi-Fi : routé, et seulement vers l'interface de sortie.
+  if ($n['mode'] === 'lan') $add($net, 'forward', ['mode' => 'route', 'dev' => $n['lan_dev']]);
   $add($net, 'bridge', ['name' => $n['bridge'], 'stp' => 'on', 'delay' => '0']);
   if ($n['mode'] !== 'l2') {
     if (!empty($n['domain'])) $add($net, 'domain', ['name' => $n['domain'], 'localOnly' => 'yes']);
@@ -596,7 +598,7 @@ function vmn_networks(?array $cfg = null): array {
       'dhcp' => ['enabled' => false, 'start' => '', 'end' => '', 'hosts' => []],
       'dns' => ['domain' => '', 'hosts' => []],
       'docker_range' => (string)($meta['docker_range'] ?? ''),
-      'docker_network' => '', 'leases' => [],
+      'docker_network' => '', 'leases' => [], 'lan_dev' => '',
     ];
     if ($p['ip']) {
       $n['subnet'] = $p['ip']['cidr'];
@@ -615,6 +617,10 @@ function vmn_networks(?array $cfg = null): array {
       $n['dns'] = array_replace(['domain' => '', 'hosts' => []], (array)($sv['dns'] ?? []));
       $rt = vmn_services_router($cfg, $name);
       if ($rt !== '') $n['services_by'] = 'router:' . $rt;
+    }
+    if ($p['mode'] === 'route' && ($meta['lan_dev'] ?? '') !== '') {
+      $n['mode'] = 'lan';
+      $n['lan_dev'] = (string)$meta['lan_dev'];
     }
     if ($n['subnet'] !== '' && $n['docker_range'] === '') {
       try { $n['docker_range'] = vmn_default_docker_range(vmn_cidr($n['subnet'])); } catch (VmnError $e) {}
@@ -686,10 +692,13 @@ function vmn_next_bridge(): string {
 function vmn_normalize_net_params(array $in, array $cfg, ?array $existing = null): array {
   $name = $existing ? $existing['name'] : vmn_valid_net_name((string)($in['name'] ?? ''));
   $mode = (string)($in['mode'] ?? ($existing['mode'] ?? 'isolated'));
-  if (!in_array($mode, ['isolated', 'nat', 'route', 'l2'], true)) throw new VmnError("Mode de réseau inconnu : $mode");
+  if (!in_array($mode, ['isolated', 'nat', 'route', 'l2', 'lan'], true)) throw new VmnError("Mode de réseau inconnu : $mode");
   $c = vmn_cidr((string)($in['subnet'] ?? ''));
   if ($c['prefix'] < 16 || $c['prefix'] > 29) throw new VmnError("Choisissez un sous-réseau entre /16 et /29.");
+  // Réseau local via Wi-Fi : une partie du réseau local lui-même (le chevauchement avec lui est voulu).
+  $up = $mode === 'lan' ? vmn_lan_check($c) : null;
   foreach (vmn_used_subnets($cfg, $name) as $u) {
+    if ($up && $u['c']['cidr'] === $up['c']['cidr']) continue;
     if (vmn_overlap($c, $u['c'])) throw new VmnError("Le sous-réseau {$c['cidr']} chevauche {$u['what']} ({$u['c']['cidr']}).");
   }
   $docker = trim((string)($in['docker_range'] ?? ''));
@@ -706,6 +715,11 @@ function vmn_normalize_net_params(array $in, array $cfg, ?array $existing = null
   }
   $dEnabled = vmn_bool($in['dhcp_enabled'] ?? true);
   $def = vmn_default_dhcp($c, $docker);
+  if ($mode === 'lan') {
+    // Petite plage : on distribue tout ce qui reste entre la passerelle et la plage Docker.
+    $def = ['start' => vmn_int2ip($c['net'] + 2),
+            'end' => vmn_int2ip(($docker !== '' ? vmn_cidr($docker)['net'] : $c['bcast']) - 1)];
+  }
   $dStart = trim((string)($in['dhcp_start'] ?? '')) ?: $def['start'];
   $dEnd = trim((string)($in['dhcp_end'] ?? '')) ?: $def['end'];
   if ($dEnabled) {
@@ -734,6 +748,7 @@ function vmn_normalize_net_params(array $in, array $cfg, ?array $existing = null
     'dhcp' => ['enabled' => $dEnabled, 'start' => $dStart, 'end' => $dEnd, 'hosts' => $hosts],
     'domain' => $domain, 'dns_hosts_flat' => $dnsHosts,
     'docker_range' => $docker, 'description' => mb_substr(trim((string)($in['description'] ?? ($existing['description'] ?? ''))), 0, 200),
+    'lan_dev' => $up ? $up['dev'] : '',
     'autostart' => vmn_bool($in['autostart'] ?? ($existing['autostart'] ?? true)),
   ];
 }
@@ -751,12 +766,14 @@ function vmn_apply_net(array $p, array &$cfg): void {
   $xml = vmn_build_net_xml([
     'name' => $p['name'], 'uuid' => $p['uuid'], 'bridge' => $p['bridge'], 'mode' => $p['mode'],
     'host_ip' => $p['host_ip'], 'prefix' => $p['prefix'], 'dhcp' => $p['dhcp'],
-    'domain' => $p['domain'], 'dns_hosts' => vmn_group_dns($p['dns_hosts_flat']),
+    'domain' => $p['domain'], 'dns_hosts' => vmn_group_dns($p['dns_hosts_flat']), 'lan_dev' => $p['lan_dev'],
   ]);
   vmn_net_define($xml);
   $meta = $cfg['networks'][$p['name']] ?? [];
   $meta['docker_range'] = $p['docker_range'];
   $meta['description'] = $p['description'];
+  if ($p['lan_dev'] !== '') $meta['lan_dev'] = $p['lan_dev'];
+  else unset($meta['lan_dev']);
   if ($p['mode'] === 'l2') {
     $meta['subnet'] = $p['subnet'];
     $meta['services'] = [
@@ -782,6 +799,7 @@ function vmn_create_network(array $in): array {
   vmn_must(['virsh', 'net-start', $p['name']], "Démarrage du réseau {$p['name']}");
   if ($p['autostart']) vmn_run(['virsh', 'net-autostart', $p['name']]);
   vmn_cfg_save($cfg);
+  if ($p['mode'] === 'lan') vmn_lan_proxy_sync(vmn_get_network($p['name'], $cfg), true);
   vmn_log("réseau créé: {$p['name']} ({$p['mode']}, {$p['subnet']}, {$p['bridge']})");
   return ['name' => $p['name'], 'bridge' => $p['bridge']];
 }
@@ -791,7 +809,7 @@ function vmn_update_network(array $in): array {
   $name = vmn_valid_net_name((string)($in['name'] ?? ''));
   $old = vmn_get_network($name, $cfg);
   if ($old['system']) throw new VmnError("Le réseau « $name » est géré par Unraid : modifiez seulement ses réservations et entrées DNS.");
-  if (!in_array($old['mode'], ['isolated', 'nat', 'route', 'l2'], true))
+  if (!in_array($old['mode'], ['isolated', 'nat', 'route', 'l2', 'lan'], true))
     throw new VmnError("Ce réseau a une configuration avancée que le plugin ne sait pas modifier.");
   $p = vmn_normalize_net_params($in, $cfg, $old);
   $structural = ($p['mode'] !== $old['mode'] || $p['subnet'] !== $old['subnet'] || $p['host_ip'] !== $old['host_ip']);
@@ -803,6 +821,7 @@ function vmn_update_network(array $in): array {
         ") et routeurs (" . implode(', ', $routers ?: ['—']) . ") avant de changer le mode ou le sous-réseau.");
     }
   }
+  if ($old['mode'] === 'lan') vmn_lan_proxy_sync($old, false);
   vmn_apply_net($p, $cfg);
   vmn_run(['virsh', 'net-autostart', $name, ...($p['autostart'] ? [] : ['--disable'])]);
   if ($old['active']) {
@@ -810,6 +829,7 @@ function vmn_update_network(array $in): array {
     vmn_run(['virsh', 'net-destroy', $name]);
     vmn_must(['virsh', 'net-start', $name], "Redémarrage du réseau $name");
     vmn_reattach_taps($p['bridge']);
+    if ($p['mode'] === 'lan') vmn_lan_proxy_sync(vmn_get_network($name, $cfg), true);
   }
   if (vmn_docker_ok() && vmn_docker_net_exists(VMN_DOCKER_PREFIX . $name)) {
     if ($structural) {
@@ -847,6 +867,7 @@ function vmn_delete_network(string $name): array {
   }
   unset($rt);
   if (vmn_docker_ok() && vmn_docker_net_exists(VMN_DOCKER_PREFIX . $name)) vmn_run(['docker', 'network', 'rm', VMN_DOCKER_PREFIX . $name]);
+  if ($n['mode'] === 'lan') vmn_lan_proxy_sync($n, false);
   if ($n['active']) vmn_run(['virsh', 'net-destroy', $name]);
   vmn_must(['virsh', 'net-undefine', $name], "Suppression du réseau $name");
   unset($cfg['networks'][$name], $cfg['layout']['net:' . $name]);
@@ -863,10 +884,12 @@ function vmn_set_network_state(string $name, string $op): array {
     case 'start':
       vmn_must(['virsh', 'net-start', $name], "Démarrage du réseau $name");
       vmn_reattach_taps($n['bridge']);
+      if ($n['mode'] === 'lan') vmn_lan_proxy_sync($n, true);
       break;
     case 'stop':
       if ($n['system']) throw new VmnError("Le réseau « $name » est géré par Unraid.");
       vmn_must(['virsh', 'net-destroy', $name], "Arrêt du réseau $name");
+      if ($n['mode'] === 'lan') vmn_lan_proxy_sync($n, false);
       break;
     case 'autostart_on':
       vmn_must(['virsh', 'net-autostart', $name], "Démarrage auto");
@@ -1056,6 +1079,11 @@ function vmn_resolve_target(string $target, array $cfg): array {
     if (!preg_match('/^[A-Za-z0-9_.-]{1,15}$/', $br) || !is_dir(VMN_SYS_NET . "/$br/bridge")) throw new VmnError("Pont introuvable : $br");
     return ['kind' => 'br', 'bridge' => $br, 'net' => null];
   }
+  if (str_starts_with($target, 'wifi:')) {
+    $w = vmn_wifi_direct();
+    if (!$w || $w['dev'] !== substr($target, 5)) throw new VmnError("Interface Wi-Fi introuvable : " . substr($target, 5));
+    return ['kind' => 'wifi', 'bridge' => $w['shim'], 'net' => null, 'wifi' => $w];
+  }
   throw new VmnError("Cible de connexion inconnue.");
 }
 
@@ -1085,6 +1113,8 @@ function vmn_link_vm(string $vm, string $target, string $reserveIp = '', string 
   if ($model === '' || $model === 'auto') $model = vmn_vm_default_model($vm);
   if (!in_array($model, ['virtio', 'virtio-net', 'virtio-transitional', 'e1000', 'e1000e', 'rtl8139', 'vmxnet3'], true)) $model = 'virtio';
   $t = vmn_resolve_target($target, $cfg);
+  // Wi-Fi direct : carte « ethernet » sur shim-wlan0, IP fixe obligatoire (voir wifi.php).
+  if ($t['kind'] === 'wifi') return vmn_link_vm_wifi($vm, $reserveIp, $model);
   $mac = vmn_random_mac();
   $running = vmn_domstate($vm) === 'running';
   if ($reserveIp !== '') {
@@ -1117,6 +1147,9 @@ function vmn_move_vm_iface(string $vm, string $mac, string $target, string $rese
   if (!vmn_vm_exists($vm)) throw new VmnError("VM introuvable : $vm");
   $mac = vmn_valid_mac($mac);
   $t = vmn_resolve_target($target, $cfg);
+  if ($t['kind'] === 'wifi') throw new VmnError("Pour le Wi-Fi direct, ajoutez une nouvelle carte (elle prend l'adresse MAC du Wi-Fi), puis retirez l'ancienne.");
+  $w = vmn_wifi_direct();
+  if ($w && $mac === $w['mac']) throw new VmnError("C'est la carte Wi-Fi direct : retirez-la et ajoutez une carte sur l'autre réseau.");
   if ($reserveIp !== '') {
     if (!$t['net'] || $t['net']['subnet'] === '') throw new VmnError("Ce réseau ne gère pas de réservations DHCP.");
     vmn_ip2int($reserveIp);
@@ -1172,7 +1205,8 @@ function vmn_unlink_vm(string $vm, string $mac): array {
   // Configuration enregistrée d'abord (une carte « au prochain démarrage » n'est pas encore branchée).
   foreach (array_merge(vmn_domiflist($vm), vmn_domiflist($vm, true)) as $i) if ($i['mac'] === $mac) $if = $i;
   if (!$if) throw new VmnError("Interface $mac introuvable sur la VM.");
-  $type = $if['type'] === 'network' ? 'network' : 'bridge';
+  $type = in_array($if['type'], ['network', 'ethernet', 'direct'], true) ? $if['type'] : 'bridge';
+  $isWifi = vmn_wifi_is_iface($if, vmn_wifi_direct());
   $running = vmn_domstate($vm) === 'running';
   $base = ['virsh', 'detach-interface', '--domain', $vm, '--type', $type, '--mac', $mac, '--config'];
   $live = false;
@@ -1189,6 +1223,7 @@ function vmn_unlink_vm(string $vm, string $mac): array {
       throw new VmnError("Déconnexion de la VM « $vm » : " . trim(preg_replace('/^error:\s*/mi', '', $out)));
   }
   vmn_forget_mac($mac);
+  if ($isWifi) vmn_wifi_forget($vm);
   vmn_log("VM déconnectée: $vm ($mac)" . ($running && !$live ? " au prochain démarrage : $why" : ''));
   return ['vm' => $vm, 'mac' => $mac, 'live' => $live, 'pending' => $running && !$live, 'reason' => $why];
 }
@@ -1277,6 +1312,7 @@ function vmn_link_container(string $container, string $target, string $ip = ''):
     return ['container' => $container, 'target' => $target, 'ip' => $ip];
   }
   $t = vmn_resolve_target($target, $cfg);
+  if ($t['kind'] === 'wifi') throw new VmnError("Un conteneur ne peut pas utiliser le Wi-Fi direct : Docker gère déjà le Wi-Fi (réseau ipvlan d'Unraid).");
   $n = $t['net'];
   $dn = vmn_ensure_docker_network($n);
   if ($ip === '') {
@@ -1563,6 +1599,11 @@ function vmn_collect(array $cfg): array {
 
   $vms = [];
   $toTarget = fn(string $src) => $bridgeToTarget[$src] ?? (isset($nets[$src]) ? 'net:' . $src : '');
+  $wifi = vmn_wifi_direct();
+  // Carte « ethernet » sur shim-wlan0 : Wi-Fi direct (IP fixe connue par la configuration du plugin).
+  $targetOf = function (array $if) use ($toTarget, $wifi) {
+    return vmn_wifi_is_iface($if, $wifi) ? 'wifi:' . $wifi['dev'] : $toTarget($if['source']);
+  };
   foreach (vmn_vm_names() as $vm) {
     $state = vmn_domstate($vm);
     $ifs = vmn_domiflist($vm);
@@ -1584,16 +1625,18 @@ function vmn_collect(array $cfg): array {
         if (!isset($next[$if['mac']])) $pending = 'remove';
         elseif ($next[$if['mac']]['source'] !== $src) { $pending = 'move'; $nextTarget = $toTarget($next[$if['mac']]['source']) ?: $next[$if['mac']]['source']; }
       }
-      $list[] = ['mac' => $if['mac'], 'type' => $if['type'], 'source' => $src, 'model' => $if['model'],
-                 'tap' => $if['iface'], 'target' => $toTarget($src),
-                 'ip' => $ips[$if['mac']] ?? ($leasesByMac[$if['mac']] ?? ($reservedByMac[$if['mac']] ?? '')),
+      $tg = $targetOf($if);
+      $list[] = ['mac' => $if['mac'], 'type' => $if['type'], 'source' => $tg !== '' && str_starts_with($tg, 'wifi:') ? $wifi['shim'] : $src, 'model' => $if['model'],
+                 'tap' => $if['iface'], 'target' => $tg,
+                 'ip' => str_starts_with($tg, 'wifi:') ? ($cfg['wifi_vms'][$vm]['ip'] ?? '') : ($ips[$if['mac']] ?? ($leasesByMac[$if['mac']] ?? ($reservedByMac[$if['mac']] ?? ''))),
                  'reserved' => $reservedByMac[$if['mac']] ?? '', 'pending' => $pending, 'next_target' => $nextTarget];
     }
     foreach ($next as $mac => $if) {
       if (isset($seen[$mac])) continue;
-      $list[] = ['mac' => $mac, 'type' => $if['type'], 'source' => $if['source'], 'model' => $if['model'], 'tap' => '-',
-                 'target' => $toTarget($if['source']), 'ip' => $reservedByMac[$mac] ?? '', 'reserved' => $reservedByMac[$mac] ?? '',
-                 'pending' => 'add', 'next_target' => ''];
+      $tg = $targetOf($if);
+      $list[] = ['mac' => $mac, 'type' => $if['type'], 'source' => str_starts_with($tg, 'wifi:') ? $wifi['shim'] : $if['source'], 'model' => $if['model'], 'tap' => '-',
+                 'target' => $tg, 'ip' => str_starts_with($tg, 'wifi:') ? ($cfg['wifi_vms'][$vm]['ip'] ?? '') : ($reservedByMac[$mac] ?? ''),
+                 'reserved' => $reservedByMac[$mac] ?? '', 'pending' => 'add', 'next_target' => ''];
     }
     $vms[$vm] = ['id' => 'vm:' . $vm, 'name' => $vm, 'state' => $state, 'ifaces' => $list];
   }
@@ -1607,7 +1650,7 @@ function vmn_uplink(): array {
   $addrs = vmn_host_addrs();
   $a = $route['dev'] !== '' ? ($addrs[$route['dev']][0] ?? null) : null;
   return ['id' => 'uplink', 'dev' => $route['dev'], 'gw' => $route['gw'], 'ip' => $a ? $a['ip'] . '/' . $a['prefix'] : '',
-          'wifi' => $route['dev'] !== '' && is_dir(VMN_SYS_NET . '/' . $route['dev'] . '/wireless')];
+          'wifi' => $route['dev'] !== '' && (is_dir(VMN_SYS_NET . '/' . $route['dev'] . '/wireless') || is_dir(VMN_SYS_NET . '/' . $route['dev'] . '/phy80211'))];
 }
 
 function vmn_state(): array {
@@ -1645,6 +1688,10 @@ function vmn_state(): array {
                   'state' => $c['state'] ?? 'absent', 'links' => $links];
   }
   $uplink = vmn_uplink();
+  $uplink['lan_suggest'] = $col['libvirt'] ? vmn_lan_suggest($col['nets']) : '';
+  $w = vmn_wifi_direct();
+  $uplink['wifi_direct'] = $w ? ['dev' => $w['dev'], 'shim' => $w['shim'], 'available' => $w['available'], 'reason' => $w['reason'],
+                                 'vms' => (object)$cfg['wifi_vms'], 'suggest' => $w['net'] ? vmn_wifi_suggest_ip($w, $cfg) : ''] : null;
   return [
     'services' => ['libvirt' => $col['libvirt'], 'docker' => $col['docker']],
     'uplink' => $uplink,
@@ -1672,6 +1719,7 @@ function vmn_reapply(): array {
         $report[] = "réseau {$n['name']} : " . ($rc === 0 ? 'démarré' : 'échec du démarrage');
       }
     }
+    $report = array_merge($report, vmn_lan_ensure_all($cfg));
   }
   if (!vmn_docker_ok()) return $report;
   $nets = vmn_networks($cfg);
@@ -1729,3 +1777,5 @@ function vmn_reapply(): array {
 
 require_once __DIR__ . '/proxy.php';
 require_once __DIR__ . '/ports.php';
+require_once __DIR__ . '/lan.php';
+require_once __DIR__ . '/wifi.php';

@@ -53,6 +53,7 @@ try {
     case 'link_vm':          $res = vmn_link_vm((string)($data['vm'] ?? ''), $s('target'), $s('reserve_ip'), $s('model', 'auto')); break;
     case 'move_vm_iface':    $res = vmn_move_vm_iface((string)($data['vm'] ?? ''), $s('mac'), $s('target'), $s('reserve_ip')); break;
     case 'unlink_vm':        $res = vmn_unlink_vm((string)($data['vm'] ?? ''), $s('mac')); break;
+    case 'wifi_set_ip':      $res = vmn_wifi_set_ip((string)($data['vm'] ?? ''), $s('ip')); break;
     case 'link_container':   $res = vmn_link_container($s('container'), $s('target'), $s('ip')); break;
     case 'unlink_container': $res = vmn_unlink_container($s('container'), $s('target')); break;
     case 'create_router':    $res = vmn_create_router($data); break;

@@ -7,7 +7,7 @@
   let root = null;
   const open = new Set();
 
-  function badge(text, cls) { return h('span', { class: 'vmnet-badge ' + (cls || '') }, text); }
+  function badge(text, cls, title) { return h('span', { class: 'vmnet-badge ' + (cls || ''), title }, text); }
   function stateBadge(on, onText, offText) { return badge(on ? onText : offText, on ? 'vmnet-on' : 'vmnet-off'); }
   function btn(label, onclick, cls, title) { return h('button', { type: 'button', class: 'vmnet-btn vmnet-sm ' + (cls || ''), onclick, title }, label); }
 
@@ -66,8 +66,11 @@
       h('div', { class: 'vmnet-svc' },
         stateBadge(st.services.libvirt, 'Service VM actif', 'Service VM arrêté'),
         stateBadge(st.services.docker, 'Docker actif', 'Docker arrêté'),
-        st.uplink && st.uplink.wifi ? badge('Unraid est en Wi-Fi : br0 inutilisable par les VM', 'vmnet-warn') : null),
+        st.uplink && st.uplink.wifi ? badge('Unraid est en Wi-Fi : br0 sans câble', 'vmnet-warn',
+          'Pour une IP sur votre réseau local : « Wi-Fi direct » (+ Carte réseau → ' + ((st.uplink.wifi_direct || {}).dev || 'wlan0') + ', une VM à la fois) ou un « Réseau local (Wi-Fi) » (plusieurs VM).') : null),
       h('div', { class: 'vmnet-grow' }),
+      st.uplink && st.uplink.wifi && st.uplink.lan_suggest && !(st.networks || []).some(n => n.mode === 'lan')
+        ? btn('+ Réseau local (Wi-Fi)', () => V.dlg.network(null, { mode: 'lan', name: 'reseau-local' }), '', 'Les VM auront leur propre IP sur votre réseau local') : null,
       btn('+ Réseau', () => V.dlg.network(), 'vmnet-primary'),
       btn('+ Routeur', () => V.dlg.router(), '', st.services.docker ? '' : 'Docker requis'),
       btn('Réappliquer', () => V.act.reapply(), '', 'Recrée les réseaux Docker et rebranche conteneurs et routeurs'),
@@ -131,7 +134,10 @@
         h('span', { class: 'vmnet-muted vmnet-small' }, ' ' + (i.model && i.model !== '-' ? i.model : '')),
         i.ip ? h('span', { class: 'vmnet-mono' }, ' · ' + i.ip) : null,
         i.pending ? badge(V.pendingText(i), 'vmnet-warn', 'La VM est allumée : ce changement sera appliqué à son prochain démarrage.') : null,
-        ' ', i.pending === 'remove' ? null : h('button', { type: 'button', class: 'vmnet-link-btn', onclick: () => V.dlg.moveNic(vm, i) }, 'changer de réseau'),
+        (i.target || '').startsWith('wifi:') && !i.ip ? badge('IP à indiquer', 'vmnet-warn', 'Carte Wi-Fi direct ajoutée hors du plugin : indiquez l’IP fixe réglée dans la VM.') : null,
+        ' ', i.pending === 'remove' ? null : (i.target || '').startsWith('wifi:')
+          ? h('button', { type: 'button', class: 'vmnet-link-btn', onclick: () => V.dlg.wifiIp(vm, i) }, i.ip ? 'changer l’IP' : 'indiquer l’IP')
+          : h('button', { type: 'button', class: 'vmnet-link-btn', onclick: () => V.dlg.moveNic(vm, i) }, 'changer de réseau'),
         ' ', i.pending === 'remove' ? null : h('button', { type: 'button', class: 'vmnet-link-btn vmnet-danger-text', onclick: () => V.act.unlinkVm(vm, i) }, 'retirer'))) : h('span', { class: 'vmnet-muted' }, 'aucune carte réseau')),
       h('td', { class: 'vmnet-right' }, btn('+ Carte réseau', () => V.dlg.addNic(vm), 'vmnet-primary'))));
     const vmTable = vmRows.length ? h('table', { class: 'vmnet-table' },
